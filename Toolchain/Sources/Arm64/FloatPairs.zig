@@ -299,28 +299,31 @@ fn pruneEarlyUses(
             partners[partner] = null;
             continue;
         }
-        if (multiple or first == null or second == null) continue;
-        const definition = instructions[first.?];
-        const follower = instructions[second.?];
         // Portable affinity can include scalar-only operators such as min/max.
-        // Delaying their leader would discard that result: both native pair
-        // emitters implement only add/subtract/multiply/divide. Check every
-        // discovered pair here, including those seeded through operand trees.
-        if (definition == .binary and (pairableResult(definition) == null or
-            pairableResult(follower) == null or
-            definition.binary.operator != follower.binary.operator))
+        // Both native emitters defer paired arithmetic and require two
+        // matching binary definitions, even when affinity starts at a transfer.
+        const definition = if (first) |index| instructions[index] else null;
+        const follower = if (second) |index| instructions[index] else null;
+        const leader_is_binary = if (definition) |value| value == .binary else false;
+        const follower_is_binary = if (follower) |value| value == .binary else false;
+        if ((leader_is_binary or follower_is_binary) and
+            (!leader_is_binary or !follower_is_binary or
+                pairableResult(definition.?) == null or pairableResult(follower.?) == null or
+                definition.?.binary.operator != follower.?.binary.operator))
         {
             partners[slot] = null;
             partners[partner] = null;
             continue;
         }
-        if (definition != .binary and definition != .copy and definition != .constant_float32) continue;
+        if (multiple or first == null or second == null) continue;
+        const leader = definition.?;
+        if (leader != .binary and leader != .copy and leader != .constant_float32) continue;
         // The encoder delays the leader until the follower. A checked load,
         // store or scalar use in between must not observe that uncomputed
         // result. Portable affinity alone does not prove this ordering.
         const definitions_can_pair = first.? < second.? and
-            (instructionsCanPair(instructions, first.?, second.?, definition) or
-                copySnapshotsFeedDeferredPair(instructions, partners, first.?, second.?, definition));
+            (instructionsCanPair(instructions, first.?, second.?, leader) or
+                copySnapshotsFeedDeferredPair(instructions, partners, first.?, second.?, leader));
         if (!definitions_can_pair) {
             partners[slot] = null;
             partners[partner] = null;
@@ -1184,4 +1187,17 @@ test "constant float pairs preserve scalar uses before their follower" {
     pruneEarlyUses(&reversed, &partners, &recurrences);
     try std.testing.expectEqual(@as(?Machine.Slot, null), partners[0]);
     try std.testing.expectEqual(@as(?Machine.Slot, null), partners[1]);
+}
+
+test "Debug register placement rejects a transfer paired with arithmetic" {
+    const instructions = [_]Machine.Instruction{
+        .{ .copy = .{ .result = 2, .operand = 0 } },
+        .{ .binary = .{ .result = 3, .operator = .add, .left = 0, .right = 1, .type = .float32 } },
+        .{ .binary = .{ .result = 4, .operator = .add, .left = 0, .right = 1, .type = .float32 } },
+        .{ .binary = .{ .result = 5, .operator = .add, .left = 0, .right = 1, .type = .float32 } },
+    };
+    var partners = [_]?Machine.Slot{ null, null, 3, 2, 5, 4 };
+    const recurrences = [_]bool{false} ** partners.len;
+    pruneEarlyUses(&instructions, &partners, &recurrences);
+    try std.testing.expectEqualSlices(?Machine.Slot, &.{ null, null, null, null, 5, 4 }, &partners);
 }

@@ -6,6 +6,10 @@ française, puis sa traduction anglaise dans `CHANGELOG.md`. Les changements en
 cours sont consignés sous `## [Unreleased]`, puis regroupés lors de la release.
 Cet historique éditorial commence à la version 0.44.1.
 
+## [Unreleased]
+
+- Le backend natif écarte les paires SIMD qui combinent un transfert flottant et un calcul. Ces paires pouvaient interrompre la compilation Debug avec `InvalidMachineProgram`.
+
 ## [0.48.0] - 2026-11-09
 
 ### Pourquoi mettre à jour ?

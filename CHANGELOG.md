@@ -6,6 +6,10 @@ required changes. Each release candidate adds its French entry first in
 is recorded under `## [Unreleased]` and consolidated when preparing a release.
 This editorial history starts with version 0.44.1.
 
+## [Unreleased]
+
+- The native backend rejects SIMD pairs that mix a floating-point transfer with an arithmetic operation. These pairs could stop Debug compilation with `InvalidMachineProgram`.
+
 ## [0.48.0] - 2026-11-09
 
 ### Why upgrade?
