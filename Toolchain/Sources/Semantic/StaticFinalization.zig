@@ -30,7 +30,7 @@ pub fn attachToEntries(self: anytype, functions: *std.ArrayList(Ir.Function)) !v
     self.terminate(&builder, .return_void);
     const blocks = try self.allocator.alloc(Ir.Block, builder.blocks.items.len);
     for (builder.blocks.items, 0..) |*block, block_index| blocks[block_index] = .{
-        .instructions = try block.instructions.toOwnedSlice(self.allocator),
+        .instructions = try block.finishInstructions(self.allocator),
         .terminator = block.terminator orelse return error.InvalidSource,
     };
     const finalizer = functions.items.len;

@@ -355,7 +355,7 @@ fn requireDependency(
 fn finishFunction(self: anytype, function: Ast.Function, builder: anytype) !Ir.Function {
     const blocks = try self.allocator.alloc(Ir.Block, builder.blocks.items.len);
     for (builder.blocks.items, 0..) |*block, index| blocks[index] = .{
-        .instructions = try block.instructions.toOwnedSlice(self.allocator),
+        .instructions = try block.finishInstructions(self.allocator),
         .instruction_positions = try block.instruction_positions.toOwnedSlice(self.allocator),
         .terminator = block.terminator orelse return error.InvalidSource,
         .terminator_position = block.terminator_position,

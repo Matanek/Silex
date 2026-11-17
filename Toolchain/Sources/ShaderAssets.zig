@@ -1,42 +1,15 @@
 const std = @import("std");
 const Ast = @import("Ast.zig");
+const CompilationTrace = @import("CompilationTrace.zig");
 const Ir = @import("Ir.zig");
 const Model = @import("Semantic/Model.zig");
 const Optionals = @import("Semantic/Optionals.zig");
 const Source = @import("Source.zig");
 const Target = @import("Target.zig").Target;
-const Workers = @import("Workers.zig");
+const Work = @import("ShaderWork.zig");
 
 const graphics_program = "GFX.GPU.Pipelines.ShaderProgram";
 const compute_program = "GFX.GPU.Pipelines.ComputeProgram";
-
-const Stage = enum { vertex, fragment, compute };
-const Output = enum {
-    reflection,
-    msl,
-    spirv,
-    dxil,
-
-    fn destination(self: Output) []const u8 {
-        return switch (self) {
-            .reflection => "JSON",
-            .msl => "MSL",
-            .spirv => "SPIRV",
-            .dxil => "DXIL",
-        };
-    }
-
-    fn extension(self: Output) []const u8 {
-        return switch (self) {
-            .reflection => "json",
-            .msl => "msl",
-            .spirv => "spv",
-            .dxil => "dxil",
-        };
-    }
-};
-const max_jobs = 6;
-const Request = struct { stage: Stage, entry: []const u8, output: Output };
 
 const GraphicsReflection = struct {
     samplers: i64 = 0,
@@ -69,7 +42,9 @@ const Input = struct {
     origin: Origin,
 };
 
-const GraphicsBuild = struct {
+// Field order comes from the package declaration; these names map the
+// compiler-generated operands back to that layout.
+const GraphicsFields = struct {
     vertex_msl: ?[]const u8 = null,
     fragment_msl: ?[]const u8 = null,
     vertex_spirv: ?[]const u8 = null,
@@ -78,17 +53,73 @@ const GraphicsBuild = struct {
     fragment_dxil: ?[]const u8 = null,
     vertex_entry: []const u8,
     fragment_entry: []const u8,
-    vertex: GraphicsReflection,
-    fragment: GraphicsReflection,
+    vertex_samplers: i64 = 0,
+    vertex_storage_textures: i64 = 0,
+    vertex_storage_buffers: i64 = 0,
+    vertex_uniform_buffers: i64 = 0,
+    fragment_samplers: i64 = 0,
+    fragment_storage_textures: i64 = 0,
+    fragment_storage_buffers: i64 = 0,
+    fragment_uniform_buffers: i64 = 0,
 };
 
-const ComputeBuild = struct {
+const ComputeFields = struct {
     msl: ?[]const u8 = null,
     spirv: ?[]const u8 = null,
     dxil: ?[]const u8 = null,
     entry: []const u8,
-    reflection: ComputeReflection,
+    samplers: i64 = 0,
+    read_only_storage_textures: i64 = 0,
+    read_only_storage_buffers: i64 = 0,
+    read_write_storage_textures: i64 = 0,
+    read_write_storage_buffers: i64 = 0,
+    uniform_buffers: i64 = 0,
+    threads_x: i64 = 1,
+    threads_y: i64 = 1,
+    threads_z: i64 = 1,
 };
+
+const Pending = struct {
+    origin: Origin,
+    batch: Work.Batch,
+    fields: union(enum) {
+        graphics: Operands(GraphicsFields),
+        compute: Operands(ComputeFields),
+    },
+};
+
+fn Operands(comptime T: type) type {
+    return struct {
+        values: T,
+        slots: [std.meta.fields(T).len]Model.ConstantSlot = @splat(.{}),
+    };
+}
+
+pub const Compilation = struct {
+    io: std.Io,
+    thread: ?std.Thread = null,
+    queue: std.Io.Queue(*Work.Batch) = undefined,
+    queue_buffer: [32]*Work.Batch = undefined,
+    pending: std.ArrayList(*Pending) = .empty,
+
+    fn run(self: *Compilation) void {
+        while (self.queue.getOneUncancelable(self.io)) |batch| {
+            batch.run();
+        } else |_| {}
+    }
+};
+
+pub fn finish(self: anytype) !void {
+    const compilation = self.shader_compilation orelse return;
+    self.shader_compilation = null;
+    if (compilation.thread) |thread| {
+        var span = if (self.trace) |trace| trace.span(.shader_wait) else CompilationTrace.Span{};
+        defer span.finish();
+        compilation.queue.close(compilation.io);
+        thread.join();
+    }
+    for (compilation.pending.items) |pending| try resolve(self, pending);
+}
 
 pub fn analyze(self: anytype, builder: anytype, structure_index: usize, call: Ast.Expression.Call) !?Model.TypedValue {
     if (!std.mem.eql(u8, call.name, "hlsl")) return null;
@@ -111,40 +142,23 @@ fn analyzeGraphics(self: anytype, builder: anytype, structure_index: usize, call
     if (fragment_entry.len == 0) return self.fail(call.name_position, "HLSL fragment entry point cannot be empty");
 
     const formats = targetOutputs(self.target orelse Target.macos_arm64);
-    var requests: [max_jobs]Request = undefined;
+    var requests: [Work.max_jobs]Work.Request = undefined;
     requests[0] = .{ .stage = .vertex, .entry = vertex_entry, .output = .reflection };
     requests[1] = .{ .stage = .fragment, .entry = fragment_entry, .output = .reflection };
+    var fields = GraphicsFields{ .vertex_entry = vertex_entry, .fragment_entry = fragment_entry };
     for (formats, 0..) |format, index| {
         requests[2 + 2 * index] = .{ .stage = .vertex, .entry = vertex_entry, .output = format };
         requests[3 + 2 * index] = .{ .stage = .fragment, .entry = fragment_entry, .output = format };
+        setGraphicsCode(&fields, format, "", "");
     }
-    const results = try buildShader(self, input, requests[0 .. 2 + 2 * formats.len]);
-    var build = GraphicsBuild{
-        .vertex_entry = vertex_entry,
-        .fragment_entry = fragment_entry,
-        .vertex = try decodeReflection(GraphicsReflection, self, input, results[0]),
-        .fragment = try decodeReflection(GraphicsReflection, self, input, results[1]),
+    const pending = try self.allocator.create(Pending);
+    pending.* = .{
+        .origin = input.origin,
+        .batch = try prepareBatch(self, input, requests[0 .. 2 + 2 * formats.len]),
+        .fields = .{ .graphics = .{ .values = fields } },
     };
-    for (formats, 0..) |format, index| {
-        const vertex = try encodeStage(self, input.origin, results[2 + 2 * index]);
-        const fragment = try encodeStage(self, input.origin, results[3 + 2 * index]);
-        switch (format) {
-            .msl => {
-                build.vertex_msl = vertex;
-                build.fragment_msl = fragment;
-            },
-            .spirv => {
-                build.vertex_spirv = vertex;
-                build.fragment_spirv = fragment;
-            },
-            .dxil => {
-                build.vertex_dxil = vertex;
-                build.fragment_dxil = fragment;
-            },
-            .reflection => unreachable,
-        }
-    }
-    return emitGraphics(self, builder, structure_index, build);
+    const deferred = try submit(self, pending);
+    return emitFields(GraphicsFields, self, builder, structure_index, &pending.fields.graphics, deferred);
 }
 
 fn analyzeCompute(self: anytype, builder: anytype, structure_index: usize, call: Ast.Expression.Call) !Model.TypedValue {
@@ -153,21 +167,48 @@ fn analyzeCompute(self: anytype, builder: anytype, structure_index: usize, call:
     const entry = try stringArgument(self, builder, call, "entry", 2, "compute_main");
     if (entry.len == 0) return self.fail(call.name_position, "HLSL compute entry point cannot be empty");
     const formats = targetOutputs(self.target orelse Target.macos_arm64);
-    var requests: [1 + 2]Request = undefined;
+    var requests: [3]Work.Request = undefined;
     requests[0] = .{ .stage = .compute, .entry = entry, .output = .reflection };
-    for (formats, 1..) |format, index| requests[index] = .{ .stage = .compute, .entry = entry, .output = format };
-    const results = try buildShader(self, input, requests[0 .. 1 + formats.len]);
-    var build = ComputeBuild{ .entry = entry, .reflection = try decodeReflection(ComputeReflection, self, input, results[0]) };
+    var fields = ComputeFields{ .entry = entry };
     for (formats, 1..) |format, index| {
-        const bytes = try encodeStage(self, input.origin, results[index]);
-        switch (format) {
-            .msl => build.msl = bytes,
-            .spirv => build.spirv = bytes,
-            .dxil => build.dxil = bytes,
-            .reflection => unreachable,
-        }
+        requests[index] = .{ .stage = .compute, .entry = entry, .output = format };
+        setComputeCode(&fields, format, "");
     }
-    return emitCompute(self, builder, structure_index, build);
+    const pending = try self.allocator.create(Pending);
+    pending.* = .{
+        .origin = input.origin,
+        .batch = try prepareBatch(self, input, requests[0 .. 1 + formats.len]),
+        .fields = .{ .compute = .{ .values = fields } },
+    };
+    const deferred = try submit(self, pending);
+    return emitFields(ComputeFields, self, builder, structure_index, &pending.fields.compute, deferred);
+}
+
+fn setGraphicsCode(fields: *GraphicsFields, format: Work.Output, vertex: []const u8, fragment: []const u8) void {
+    switch (format) {
+        .msl => {
+            fields.vertex_msl = vertex;
+            fields.fragment_msl = fragment;
+        },
+        .spirv => {
+            fields.vertex_spirv = vertex;
+            fields.fragment_spirv = fragment;
+        },
+        .dxil => {
+            fields.vertex_dxil = vertex;
+            fields.fragment_dxil = fragment;
+        },
+        .reflection => unreachable,
+    }
+}
+
+fn setComputeCode(fields: *ComputeFields, format: Work.Output, bytes: []const u8) void {
+    switch (format) {
+        .msl => fields.msl = bytes,
+        .spirv => fields.spirv = bytes,
+        .dxil => fields.dxil = bytes,
+        .reflection => unreachable,
+    }
 }
 
 fn validateArguments(self: anytype, call: Ast.Expression.Call, names: []const []const u8) !void {
@@ -278,7 +319,7 @@ fn compileTimeString(self: anytype, builder: anytype, expression: *Ast.Expressio
     return self.fail(expression.position, message);
 }
 
-fn targetOutputs(target: Target) []const Output {
+fn targetOutputs(target: Target) []const Work.Output {
     return switch (target.platform) {
         .macos => &.{.msl},
         .linux => &.{.spirv},
@@ -286,76 +327,27 @@ fn targetOutputs(target: Target) []const Output {
     };
 }
 
-fn decodeReflection(comptime T: type, self: anytype, input: Input, result: JobResult) !T {
-    const bytes = try result.read(self, input.origin);
+fn decodeReflection(comptime T: type, self: anytype, origin: Origin, result: Work.JobResult) !T {
+    const bytes = try readResult(self, origin, result);
     return std.json.parseFromSliceLeaky(T, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch {
-        return self.fail(input.origin.position, if (T == ComputeReflection)
+        return self.fail(origin.position, if (T == ComputeReflection)
             "Shadercross returned invalid compute reflection data"
         else
             "Shadercross returned invalid graphics reflection data");
     };
 }
 
-fn encodeStage(self: anytype, origin: Origin, result: JobResult) ![]const u8 {
-    return hex(self.allocator, try result.read(self, origin));
+fn readResult(self: anytype, origin: Origin, result: Work.JobResult) ![]const u8 {
+    return switch (result) {
+        .ready => |bytes| bytes,
+        .failed => |stderr| failShadercross(self, origin, stderr),
+        .spawn_error => |err| self.fail(origin.position, try std.fmt.allocPrint(self.allocator, "cannot start Shadercross: {t}", .{err})),
+        .read_error => |err| self.fail(origin.position, try std.fmt.allocPrint(self.allocator, "cannot read Shadercross output: {t}", .{err})),
+        .prepare_error => |err| self.fail(origin.position, try std.fmt.allocPrint(self.allocator, "cannot prepare Shadercross output: {t}", .{err})),
+    };
 }
 
-const JobResult = union(enum) {
-    ready: []const u8,
-    failed: []const u8,
-    spawn_error: anyerror,
-    read_error: anyerror,
-
-    fn read(self: JobResult, analyzer: anytype, origin: Origin) ![]const u8 {
-        return switch (self) {
-            .ready => |bytes| bytes,
-            .failed => |stderr| failShadercross(analyzer, origin, stderr),
-            .spawn_error => |err| analyzer.fail(origin.position, try std.fmt.allocPrint(analyzer.allocator, "cannot start Shadercross: {t}", .{err})),
-            .read_error => |err| analyzer.fail(origin.position, try std.fmt.allocPrint(analyzer.allocator, "cannot read Shadercross output: {t}", .{err})),
-        };
-    }
-};
-
-const Job = struct {
-    request: Request,
-    path: []const u8,
-};
-
-const JobWorker = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    tool: []const u8,
-    input: Input,
-    jobs: []const Job,
-    results: []JobResult,
-    index: usize,
-    stride: usize,
-
-    fn run(self: *JobWorker) void {
-        var index = self.index;
-        while (index < self.jobs.len) : (index += self.stride) {
-            self.results[index] = self.runJob(self.jobs[index]);
-        }
-    }
-
-    fn runJob(self: JobWorker, job: Job) JobResult {
-        const result = std.process.run(self.allocator, self.io, .{ .argv = &.{
-            self.tool, self.input.path,             "-s", "HLSL",            "-d", job.request.output.destination(),
-            "-t",      @tagName(job.request.stage), "-e", job.request.entry, "-I", self.input.include_directory,
-            "-o",      job.path,
-        } }) catch |err| return .{ .spawn_error = err };
-        switch (result.term) {
-            .exited => |code| if (code != 0) return .{ .failed = result.stderr },
-            else => return .{ .failed = result.stderr },
-        }
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, job.path, self.allocator, .limited(64 * 1024 * 1024)) catch |err| return .{ .read_error = err };
-        return .{ .ready = bytes };
-    }
-};
-
-fn buildShader(self: anytype, input: Input, requests: []const Request) ![max_jobs]JobResult {
-    var span = if (self.trace) |trace| trace.span(.shader_compilation) else @import("CompilationTrace.zig").Span{};
-    defer span.finish();
+fn prepareBatch(self: anytype, input: Input, requests: []const Work.Request) !Work.Batch {
     const io = self.io orelse return self.fail(input.origin.position, "HLSL compilation is unavailable in this compiler context");
     const tool = self.shadercross_path orelse return self.fail(
         input.origin.position,
@@ -365,36 +357,86 @@ fn buildShader(self: anytype, input: Input, requests: []const Request) ![max_job
         input.origin.position,
         "Shadercross is not installed; run 'silex setup' before compiling HLSL",
     );
-    var nonce: [16]u8 = undefined;
-    io.random(&nonce);
-    const directory = try std.fmt.allocPrint(self.allocator, ".silex/cache/shaders/work-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
-    std.Io.Dir.cwd().createDirPath(io, directory) catch |err| {
-        return self.fail(input.origin.position, try std.fmt.allocPrint(self.allocator, "cannot prepare Shadercross output: {t}", .{err}));
-    };
-    defer std.Io.Dir.cwd().deleteTree(io, directory) catch {};
-
-    var jobs: [max_jobs]Job = undefined;
-    for (requests, 0..) |request, index| {
-        const name = try std.fmt.allocPrint(self.allocator, "{d}.{s}", .{ index, request.output.extension() });
-        jobs[index] = .{ .request = request, .path = try std.fs.path.join(self.allocator, &.{ directory, name }) };
-    }
-    var results: [max_jobs]JobResult = @splat(.{ .ready = &.{} });
-    const count = @min(@max(1, self.shader_worker_count), @min(requests.len, Workers.max_count));
-    var workers: [Workers.max_count]JobWorker = undefined;
-    for (workers[0..count], 0..) |*worker, index| worker.* = .{
+    var batch = Work.Batch{
         .allocator = self.allocator,
         .io = io,
         .tool = tool,
-        .input = input,
-        .jobs = jobs[0..requests.len],
-        .results = results[0..requests.len],
-        .index = index,
-        .stride = count,
+        .path = input.path,
+        .include_directory = input.include_directory,
+        .worker_count = self.shader_worker_count,
+        .count = requests.len,
     };
-    Workers.run(JobWorker, workers[0..count], JobWorker.run);
-    // Workers never touch semantic state. The caller consumes the results in
-    // request order, including reflection parsing and diagnostic selection.
-    return results;
+    @memcpy(batch.requests[0..requests.len], requests);
+    return batch;
+}
+
+fn submit(self: anytype, pending: *Pending) !bool {
+    if (self.shader_worker_count <= 1) {
+        pending.batch.run();
+        try resolve(self, pending);
+        return false;
+    }
+    const compilation = self.shader_compilation orelse first: {
+        const state = try self.allocator.create(Compilation);
+        state.* = .{ .io = pending.batch.io };
+        state.queue = .init(&state.queue_buffer);
+        state.thread = std.Thread.spawn(.{ .stack_size = Work.stack_bytes }, Compilation.run, .{state}) catch null;
+        self.shader_compilation = state;
+        break :first state;
+    };
+    if (compilation.thread == null) {
+        pending.batch.run();
+        try resolve(self, pending);
+        return false;
+    }
+    try compilation.pending.append(self.allocator, pending);
+    compilation.queue.putOneUncancelable(compilation.io, &pending.batch) catch unreachable;
+    return true;
+}
+
+fn resolve(self: anytype, pending: *Pending) !void {
+    if (self.trace) |trace| trace.record(.shader_compilation, pending.batch.elapsed_ns);
+    if (pending.batch.allocation_failure) |err| return err;
+    const origin = pending.origin;
+    const results = pending.batch.results;
+    const requests = pending.batch.requests[0..pending.batch.count];
+    switch (pending.fields) {
+        .graphics => |*fields| {
+            const vertex = try decodeReflection(GraphicsReflection, self, origin, results[0]);
+            const fragment = try decodeReflection(GraphicsReflection, self, origin, results[1]);
+            fields.values.vertex_samplers = vertex.samplers;
+            fields.values.vertex_storage_textures = vertex.storage_textures;
+            fields.values.vertex_storage_buffers = vertex.storage_buffers;
+            fields.values.vertex_uniform_buffers = vertex.uniform_buffers;
+            fields.values.fragment_samplers = fragment.samplers;
+            fields.values.fragment_storage_textures = fragment.storage_textures;
+            fields.values.fragment_storage_buffers = fragment.storage_buffers;
+            fields.values.fragment_uniform_buffers = fragment.uniform_buffers;
+            var index: usize = 2;
+            while (index < requests.len) : (index += 2) {
+                const vertex_code = try hex(self.allocator, try readResult(self, origin, results[index]));
+                const fragment_code = try hex(self.allocator, try readResult(self, origin, results[index + 1]));
+                setGraphicsCode(&fields.values, requests[index].output, vertex_code, fragment_code);
+            }
+            try applyFields(GraphicsFields, self, fields);
+        },
+        .compute => |*fields| {
+            const reflection = try decodeReflection(ComputeReflection, self, origin, results[0]);
+            fields.values.samplers = reflection.samplers;
+            fields.values.read_only_storage_textures = reflection.readonly_storage_textures;
+            fields.values.read_only_storage_buffers = reflection.readonly_storage_buffers;
+            fields.values.read_write_storage_textures = reflection.readwrite_storage_textures;
+            fields.values.read_write_storage_buffers = reflection.readwrite_storage_buffers;
+            fields.values.uniform_buffers = reflection.uniform_buffers;
+            fields.values.threads_x = reflection.threadcount_x;
+            fields.values.threads_y = reflection.threadcount_y;
+            fields.values.threads_z = reflection.threadcount_z;
+            for (requests[1..], results[1..requests.len]) |request, result| {
+                setComputeCode(&fields.values, request.output, try hex(self.allocator, try readResult(self, origin, result)));
+            }
+            try applyFields(ComputeFields, self, fields);
+        },
+    }
 }
 
 fn failShadercross(self: anytype, origin: Origin, stderr: []const u8) Source.Error {
@@ -457,82 +499,58 @@ pub fn parseDiagnostic(stderr: []const u8) ?ParsedDiagnostic {
     return .{ .path = path, .line = line, .column = column, .message = stderr[cursor..end] };
 }
 
-fn emitGraphics(self: anytype, builder: anytype, structure_index: usize, build: GraphicsBuild) !Model.TypedValue {
+fn emitFields(comptime T: type, self: anytype, builder: anytype, structure_index: usize, operands: *Operands(T), deferred: bool) !Model.TypedValue {
     var fields: std.ArrayList(Ir.ValueId) = .empty;
     for (self.structures[structure_index].fields) |field| {
-        const value = if (std.mem.eql(u8, field.name, "vertex_msl"))
-            try optionalString(self, builder, field.type, build.vertex_msl)
-        else if (std.mem.eql(u8, field.name, "fragment_msl"))
-            try optionalString(self, builder, field.type, build.fragment_msl)
-        else if (std.mem.eql(u8, field.name, "vertex_spirv"))
-            try optionalString(self, builder, field.type, build.vertex_spirv)
-        else if (std.mem.eql(u8, field.name, "fragment_spirv"))
-            try optionalString(self, builder, field.type, build.fragment_spirv)
-        else if (std.mem.eql(u8, field.name, "vertex_dxil"))
-            try optionalString(self, builder, field.type, build.vertex_dxil)
-        else if (std.mem.eql(u8, field.name, "fragment_dxil"))
-            try optionalString(self, builder, field.type, build.fragment_dxil)
-        else if (std.mem.eql(u8, field.name, "vertex_entry"))
-            try stringValue(self, builder, build.vertex_entry)
-        else if (std.mem.eql(u8, field.name, "fragment_entry"))
-            try stringValue(self, builder, build.fragment_entry)
-        else if (std.mem.eql(u8, field.name, "vertex_samplers"))
-            try integerValue(self, builder, build.vertex.samplers)
-        else if (std.mem.eql(u8, field.name, "vertex_storage_textures"))
-            try integerValue(self, builder, build.vertex.storage_textures)
-        else if (std.mem.eql(u8, field.name, "vertex_storage_buffers"))
-            try integerValue(self, builder, build.vertex.storage_buffers)
-        else if (std.mem.eql(u8, field.name, "vertex_uniform_buffers"))
-            try integerValue(self, builder, build.vertex.uniform_buffers)
-        else if (std.mem.eql(u8, field.name, "fragment_samplers"))
-            try integerValue(self, builder, build.fragment.samplers)
-        else if (std.mem.eql(u8, field.name, "fragment_storage_textures"))
-            try integerValue(self, builder, build.fragment.storage_textures)
-        else if (std.mem.eql(u8, field.name, "fragment_storage_buffers"))
-            try integerValue(self, builder, build.fragment.storage_buffers)
-        else if (std.mem.eql(u8, field.name, "fragment_uniform_buffers"))
-            try integerValue(self, builder, build.fragment.uniform_buffers)
-        else
-            return self.fail(.{ .offset = 0, .line = 1, .column = 1 }, "invalid GFX ShaderProgram contract");
+        const value = value: {
+            inline for (std.meta.fields(T), 0..) |operand, index| {
+                if (std.mem.eql(u8, field.name, operand.name)) {
+                    const value = @field(operands.values, operand.name);
+                    const block = &builder.blocks.items[builder.current_block];
+                    const instruction_index = block.instructions.items.len;
+                    const emitted = switch (operand.type) {
+                        []const u8 => try stringValue(self, builder, value),
+                        ?[]const u8 => try optionalString(self, builder, field.type, value),
+                        i64 => try integerValue(self, builder, value),
+                        else => unreachable,
+                    };
+                    if (deferred and switch (operand.type) {
+                        i64 => true,
+                        ?[]const u8 => value != null,
+                        else => false,
+                    }) {
+                        try block.deferConstant(self.allocator, instruction_index, &operands.slots[index]);
+                    }
+                    break :value emitted;
+                }
+            }
+            return self.fail(.{ .offset = 0, .line = 1, .column = 1 }, if (T == GraphicsFields)
+                "invalid GFX ShaderProgram contract"
+            else
+                "invalid GFX ComputeProgram contract");
+        };
         try fields.append(self.allocator, value.value);
     }
     return structureValue(self, builder, structure_index, try fields.toOwnedSlice(self.allocator));
 }
 
-fn emitCompute(self: anytype, builder: anytype, structure_index: usize, build: ComputeBuild) !Model.TypedValue {
-    var fields: std.ArrayList(Ir.ValueId) = .empty;
-    for (self.structures[structure_index].fields) |field| {
-        const value = if (std.mem.eql(u8, field.name, "msl"))
-            try optionalString(self, builder, field.type, build.msl)
-        else if (std.mem.eql(u8, field.name, "spirv"))
-            try optionalString(self, builder, field.type, build.spirv)
-        else if (std.mem.eql(u8, field.name, "dxil"))
-            try optionalString(self, builder, field.type, build.dxil)
-        else if (std.mem.eql(u8, field.name, "entry"))
-            try stringValue(self, builder, build.entry)
-        else if (std.mem.eql(u8, field.name, "samplers"))
-            try integerValue(self, builder, build.reflection.samplers)
-        else if (std.mem.eql(u8, field.name, "read_only_storage_textures"))
-            try integerValue(self, builder, build.reflection.readonly_storage_textures)
-        else if (std.mem.eql(u8, field.name, "read_only_storage_buffers"))
-            try integerValue(self, builder, build.reflection.readonly_storage_buffers)
-        else if (std.mem.eql(u8, field.name, "read_write_storage_textures"))
-            try integerValue(self, builder, build.reflection.readwrite_storage_textures)
-        else if (std.mem.eql(u8, field.name, "read_write_storage_buffers"))
-            try integerValue(self, builder, build.reflection.readwrite_storage_buffers)
-        else if (std.mem.eql(u8, field.name, "uniform_buffers"))
-            try integerValue(self, builder, build.reflection.uniform_buffers)
-        else if (std.mem.eql(u8, field.name, "threads_x"))
-            try integerValue(self, builder, build.reflection.threadcount_x)
-        else if (std.mem.eql(u8, field.name, "threads_y"))
-            try integerValue(self, builder, build.reflection.threadcount_y)
-        else if (std.mem.eql(u8, field.name, "threads_z"))
-            try integerValue(self, builder, build.reflection.threadcount_z)
-        else
-            return self.fail(.{ .offset = 0, .line = 1, .column = 1 }, "invalid GFX ComputeProgram contract");
-        try fields.append(self.allocator, value.value);
+fn applyFields(comptime T: type, self: anytype, fields: *Operands(T)) !void {
+    inline for (std.meta.fields(T), 0..) |field, index| {
+        const slot = fields.slots[index];
+        if (slot.emitted) {
+            const value = @field(fields.values, field.name);
+            switch (field.type) {
+                ?[]const u8 => if (slot.instruction) |instruction| {
+                    instruction.constant_str.value = value.?;
+                },
+                i64 => {
+                    const bits = try resourceBits(self, value);
+                    if (slot.instruction) |instruction| instruction.constant_int.bits = bits;
+                },
+                else => unreachable,
+            }
+        }
     }
-    return structureValue(self, builder, structure_index, try fields.toOwnedSlice(self.allocator));
 }
 
 fn stringValue(self: anytype, builder: anytype, value: []const u8) !Model.TypedValue {
@@ -542,10 +560,15 @@ fn stringValue(self: anytype, builder: anytype, value: []const u8) !Model.TypedV
 }
 
 fn integerValue(self: anytype, builder: anytype, value: i64) !Model.TypedValue {
-    if (value < 0) return self.fail(.{ .offset = 0, .line = 1, .column = 1 }, "Shadercross returned a negative resource count");
+    const bits = try resourceBits(self, value);
     const result = try self.newValue(builder, .int);
-    try self.emit(builder, .{ .constant_int = .{ .result = result, .bits = @intCast(value) } });
+    try self.emit(builder, .{ .constant_int = .{ .result = result, .bits = bits } });
     return .{ .type = .int, .value = result };
+}
+
+fn resourceBits(self: anytype, value: i64) !u64 {
+    if (value < 0) return self.fail(.{ .offset = 0, .line = 1, .column = 1 }, "Shadercross returned a negative resource count");
+    return @intCast(value);
 }
 
 fn optionalString(self: anytype, builder: anytype, type_value: Ast.Type, value: ?[]const u8) !Model.TypedValue {

@@ -46,7 +46,7 @@ pub fn analyze(self: anytype, structure_index: usize, method_index: usize, metho
 
     const blocks = try self.allocator.alloc(Ir.Block, builder.blocks.items.len);
     for (builder.blocks.items, 0..) |*block, index| blocks[index] = .{
-        .instructions = try block.instructions.toOwnedSlice(self.allocator),
+        .instructions = try block.finishInstructions(self.allocator),
         .terminator = block.terminator orelse return error.InvalidSource,
     };
     return .{

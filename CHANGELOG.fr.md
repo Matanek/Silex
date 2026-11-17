@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- La compilation HLSL peut se poursuivre pendant l’analyse sémantique. Les sorties intermédiaires des shaders restent temporaires.
 - La compilation HLSL lance en parallèle la réflexion et la génération des shaders, dans la limite des travailleurs configurés. Les sorties temporaires de Shadercross sont supprimées après lecture.
 - Après une petite édition, le mode Debug natif réutilise les fonctions machine avant leur traduction quand l’IR et ses dépendances correspondent. Le cache conserve un instantané par entrée et par cible, dans son budget existant.
 - Une modification limitée au corps d’une fonction ordinaire peut réutiliser le code déjà analysé des packages tant que les déclarations et les spécialisations qui les concernent restent identiques.

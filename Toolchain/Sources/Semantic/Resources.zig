@@ -224,7 +224,7 @@ pub fn analyzeDrop(self: anytype, structure_index: usize, declaration: Ast.Struc
     }
     const blocks = try self.allocator.alloc(Ir.Block, builder.blocks.items.len);
     for (builder.blocks.items, 0..) |*block, index| blocks[index] = .{
-        .instructions = try block.instructions.toOwnedSlice(self.allocator),
+        .instructions = try block.finishInstructions(self.allocator),
         .instruction_positions = try block.instruction_positions.toOwnedSlice(self.allocator),
         .terminator = block.terminator orelse return error.InvalidSource,
         .terminator_position = block.terminator_position,
@@ -259,7 +259,7 @@ pub fn analyzeClassFields(self: anytype, structure_index: usize, declaration: As
     self.terminate(&builder, .return_void);
     const blocks = try self.allocator.alloc(Ir.Block, builder.blocks.items.len);
     for (builder.blocks.items, 0..) |*block, block_index| blocks[block_index] = .{
-        .instructions = try block.instructions.toOwnedSlice(self.allocator),
+        .instructions = try block.finishInstructions(self.allocator),
         .instruction_positions = try block.instruction_positions.toOwnedSlice(self.allocator),
         .terminator = block.terminator orelse return error.InvalidSource,
         .terminator_position = block.terminator_position,

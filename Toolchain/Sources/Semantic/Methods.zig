@@ -186,7 +186,7 @@ pub fn analyze(self: anytype, structure_index: usize, method_index: usize, sourc
 
     const blocks = try self.allocator.alloc(Ir.Block, builder.blocks.items.len);
     for (builder.blocks.items, 0..) |*block, block_index| blocks[block_index] = .{
-        .instructions = try block.instructions.toOwnedSlice(self.allocator),
+        .instructions = try block.finishInstructions(self.allocator),
         .instruction_positions = try block.instruction_positions.toOwnedSlice(self.allocator),
         .terminator = block.terminator orelse return error.InvalidSource,
         .terminator_position = block.terminator_position,
@@ -246,7 +246,7 @@ fn analyzeStatic(self: anytype, structure_index: usize, method_index: usize, met
     }
     const blocks = try self.allocator.alloc(Ir.Block, builder.blocks.items.len);
     for (builder.blocks.items, 0..) |*block, block_index| blocks[block_index] = .{
-        .instructions = try block.instructions.toOwnedSlice(self.allocator),
+        .instructions = try block.finishInstructions(self.allocator),
         .instruction_positions = try block.instruction_positions.toOwnedSlice(self.allocator),
         .terminator = block.terminator orelse return error.InvalidSource,
         .terminator_position = block.terminator_position,

@@ -107,7 +107,7 @@ pub fn analyze(self: anytype, structure_index: usize, method: Ast.Function) !Ir.
 
     const blocks = try self.allocator.alloc(Ir.Block, 1);
     blocks[0] = .{
-        .instructions = try builder.blocks.items[0].instructions.toOwnedSlice(self.allocator),
+        .instructions = try builder.blocks.items[0].finishInstructions(self.allocator),
         .terminator = builder.blocks.items[0].terminator orelse return error.InvalidSource,
     };
 
@@ -155,7 +155,7 @@ fn analyzeWorld(self: anytype, structure_index: usize, method: Ast.Function) !Ir
     self.terminate(&builder, .{ .return_value = component_reference });
     const blocks = try self.allocator.alloc(Ir.Block, 1);
     blocks[0] = .{
-        .instructions = try builder.blocks.items[0].instructions.toOwnedSlice(self.allocator),
+        .instructions = try builder.blocks.items[0].finishInstructions(self.allocator),
         .terminator = builder.blocks.items[0].terminator orelse return error.InvalidSource,
     };
     return .{

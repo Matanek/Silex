@@ -31,11 +31,17 @@ Named package functions can also reuse lowered IR when their analysis has no
 state to replay, such as asset dependencies, tuple inference, or discovery
 of callback captures and bound methods.
 
-For HLSL, the frontend runs the independent Shadercross requests for the
-active program in parallel, under the compilation worker limit. Shader
-reflection and diagnostics are consumed in request order. Shadercross output
-files are isolated per build and removed after reading. Shader sources and
-includes continue to participate in cache invalidation.
+With multiple compilation workers, HLSL compilation overlaps semantic lowering.
+Shadercross runs the independent requests for each program under the worker
+limit. The frontend fills the shader operands and consumes diagnostics in
+request order before publishing typed functions. A single worker resolves
+each program synchronously. Shadercross outputs are isolated per build and
+removed after reading. Shader sources and includes continue to participate in
+cache invalidation.
+
+In a compilation trace, `shader_compilation` measures time spent running
+shader batches. `shader_wait` measures the remaining wait after semantic
+lowering. The batch time can overlap other frontend phases.
 
 Native Debug builds keep one snapshot of prepared machine functions per
 entry and target. The lookup runs before instruction lowering. It checks the

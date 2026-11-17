@@ -12,6 +12,7 @@ const Packages = @import("../Packages.zig");
 const PackageCache = @import("PackageCache.zig");
 const Numeric = @import("../Numeric.zig");
 const Source = @import("../Source.zig");
+const ShaderAssets = @import("../ShaderAssets.zig");
 const Mutation = @import("Mutation.zig");
 const Moves = @import("Moves.zig");
 const Copies = @import("Copies.zig");
@@ -103,6 +104,7 @@ pub const Analyzer = struct {
     source_files: []const []const u8 = &.{},
     shadercross_path: ?[]const u8 = null,
     shader_worker_count: u16 = 1,
+    shader_compilation: ?*ShaderAssets.Compilation = null,
     shader_files: std.ArrayList([]const u8) = .empty,
     embedded_files: std.ArrayList([]const u8) = .empty,
     embedded_file_uses: std.ArrayList(EmbeddedFiles.Use) = .empty,
@@ -124,6 +126,14 @@ pub const Analyzer = struct {
         return self.analyzeProgram(program, false);
     }
     fn analyzeProgram(self: *Analyzer, source_program: Ast.Program, require_entry: bool) AnalyzeError!Ir.Program {
+        // Earlier asset diagnostics retain priority if semantic lowering
+        // finds a later error while those assets are still being compiled.
+        return self.lowerProgram(source_program, require_entry) catch |err| {
+            try ShaderAssets.finish(self);
+            return err;
+        };
+    }
+    fn lowerProgram(self: *Analyzer, source_program: Ast.Program, require_entry: bool) AnalyzeError!Ir.Program {
         self.class_drop_plans.reset();
         self.diagnostic = null;
         const program = materialized: {
@@ -409,7 +419,11 @@ pub const Analyzer = struct {
                 try functions.append(self.allocator, source_functions[function_id].?);
             }
             try functions.appendSlice(self.allocator, generated_functions.items);
-            if (try StaticInitialization.analyze(self)) |initializer| {
+            const static_initializer = try StaticInitialization.analyze(self);
+            // Finish shader constants before cloning instructions into entry
+            // points or publishing functions in the package cache.
+            try ShaderAssets.finish(self);
+            if (static_initializer) |initializer| {
                 const initializer_id = functions.items.len;
                 try functions.append(self.allocator, initializer);
                 try StaticInitialization.attachToEntries(self, &functions, initializer_id);
@@ -758,7 +772,7 @@ pub const Analyzer = struct {
         var blocks: std.ArrayList(Ir.Block) = .empty;
         for (builder.blocks.items) |*block| {
             try blocks.append(self.allocator, .{
-                .instructions = try block.instructions.toOwnedSlice(self.allocator),
+                .instructions = try block.finishInstructions(self.allocator),
                 .instruction_positions = try block.instruction_positions.toOwnedSlice(self.allocator),
                 .terminator = block.terminator orelse return error.InvalidSource,
                 .terminator_position = block.terminator_position,
