@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- Native Debug builds reuse copy cleanup and register placement for unchanged machine functions. Large programs spread the remaining work across the compiler workers.
 - An edit confined to an ordinary function body can reuse previously analyzed package code when the relevant declarations and specializations stay the same.
 - The native backend rejects SIMD pairs that mix a floating-point transfer with an arithmetic operation. These pairs could stop Debug compilation with `InvalidMachineProgram`.
 

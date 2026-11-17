@@ -41,13 +41,17 @@ pub const Mode = enum { debug, release };
 pub fn simplifyDebugCopies(allocator: Allocator, program: Machine.Program) Machine.Error!Machine.Program {
     const functions = try allocator.alloc(Machine.Function, program.functions.len);
     for (program.functions, 0..) |function, index| {
-        const forwarded = try @import("StackCopyForwarding.zig").optimize(allocator, function);
-        functions[index] = try DeadCopyLeaves.optimize(allocator, forwarded);
+        functions[index] = try simplifyDebugFunction(allocator, function);
     }
     var result = program;
     result.functions = functions;
     try Machine.validate(result);
     return result;
+}
+
+pub fn simplifyDebugFunction(allocator: Allocator, function: Machine.Function) Machine.Error!Machine.Function {
+    const forwarded = try @import("StackCopyForwarding.zig").optimize(allocator, function);
+    return DeadCopyLeaves.optimize(allocator, forwarded);
 }
 
 pub fn lowerWithMode(allocator: Allocator, program: Ir.Program, mode: Mode) Machine.Error!Machine.Program {
@@ -529,7 +533,9 @@ fn lowerSlpGroups(allocator: Allocator, layout: Layout, plan: Slp.Plan) Allocato
     const groups = try allocator.alloc(Machine.FloatLaneGroup, plan.groups.len);
     var count: usize = 0;
     for (plan.groups) |group| {
-        var slots: [4]Machine.Slot = undefined;
+        // The machine cache serializes the whole group, including lanes that
+        // placement does not use. Give those slots a deterministic value.
+        var slots: [4]Machine.Slot = @splat(0);
         var valid = true;
         for (0..group.width) |lane| {
             const span = switch (group.lanes[lane]) {
@@ -558,6 +564,31 @@ fn lowerSlpGroups(allocator: Allocator, layout: Layout, plan: Slp.Plan) Allocato
         }
     }.before);
     return groups[0..count];
+}
+
+test "lowered SIMD groups have deterministic inactive slots" {
+    const allocator = std.testing.allocator;
+    const layout: Layout = .{
+        .values = &.{ .{ .start = 5, .width = 1 }, .{ .start = 9, .width = 1 } },
+        .locals = &.{},
+        .parameters = &.{},
+        .capture_parameters = &.{},
+        .environments = &.{},
+        .return_width = 0,
+        .return_aggregate = false,
+        .hidden_return_slot = null,
+        .slot_count = 10,
+        .reuses_slots = false,
+    };
+    const groups = try lowerSlpGroups(allocator, layout, .{ .groups = &.{.{
+        .lanes = .{ .{ .value = 0 }, .{ .value = 1 }, .{ .value = 0 }, .{ .value = 1 } },
+        .width = 2,
+        .priority = 1,
+        .recurrence = false,
+        .in_loop = false,
+    }} });
+    defer allocator.free(groups);
+    try std.testing.expectEqual([4]Machine.Slot{ 5, 9, 0, 0 }, groups[0].slots);
 }
 
 fn lowerInstruction(

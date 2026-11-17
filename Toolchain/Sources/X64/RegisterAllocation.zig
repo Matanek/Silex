@@ -26,26 +26,31 @@ pub fn allocateProgram(allocator: Allocator, program: Machine.Program) (Allocato
     var result = program;
     const functions = try allocator.alloc(Machine.Function, program.functions.len);
     for (program.functions, 0..) |function, index| {
-        functions[index] = try AggregateCallForwarding.optimize(allocator, function);
-        functions[index].register_slots = try allocate(allocator, functions[index]);
-        functions[index].float_lane_slots = try FloatLaneAllocation.allocateFloatLanePairsFor(
-            allocator,
-            functions[index],
-            .x64,
-            &float_lane_registers,
-        );
-        functions[index].float_register_slots = try FloatLaneAllocation.allocateFloatScalarsFor(
-            allocator,
-            functions[index],
-            &.{ 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
-            scalarFloatInstruction,
-        );
-        functions[index].stack_slot_base = residentStackPrefix(functions[index], functions[index].register_slots);
-        functions[index].frame_size = try Machine.frameSize(functions[index].slot_count - functions[index].stack_slot_base);
+        functions[index] = try allocateFunction(allocator, function);
     }
     result.functions = functions;
     try Machine.validate(result);
     return result;
+}
+
+pub fn allocateFunction(allocator: Allocator, function: Machine.Function) (Allocator.Error || Machine.Error)!Machine.Function {
+    var prepared = try AggregateCallForwarding.optimize(allocator, function);
+    prepared.register_slots = try allocate(allocator, prepared);
+    prepared.float_lane_slots = try FloatLaneAllocation.allocateFloatLanePairsFor(
+        allocator,
+        prepared,
+        .x64,
+        &float_lane_registers,
+    );
+    prepared.float_register_slots = try FloatLaneAllocation.allocateFloatScalarsFor(
+        allocator,
+        prepared,
+        &.{ 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+        scalarFloatInstruction,
+    );
+    prepared.stack_slot_base = residentStackPrefix(prepared, prepared.register_slots);
+    prepared.frame_size = try Machine.frameSize(prepared.slot_count - prepared.stack_slot_base);
+    return prepared;
 }
 
 fn scalarFloatInstruction(instruction: Machine.Instruction) FloatLaneAllocation.ScalarFloatAccess {

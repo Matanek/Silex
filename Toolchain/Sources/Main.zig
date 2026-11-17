@@ -2106,14 +2106,15 @@ fn compileNativeOptions(
     if (options.mode == .debug) {
         var allocation_span = trace.span(.register_allocation);
         defer allocation_span.finish();
-        machine = Lower.simplifyDebugCopies(allocator, machine) catch |err| {
-            std.debug.print("silex: native Debug copy lowering failed: {t}\n", .{err});
+        const prepared = DebugNative.prepare(allocator, machine, target, worker_count, if (options.cache)
+            .{ .io = init.io, .source_path = options.source_path }
+        else
+            null) catch |err| {
+            std.debug.print("silex: native Debug preparation failed: {t}\n", .{err});
             return 1;
         };
-        machine = DebugNative.allocate(allocator, machine, target) catch |err| {
-            std.debug.print("silex: native Debug register placement failed: {t}\n", .{err});
-            return 1;
-        };
+        machine = prepared.program;
+        trace.metrics.debug_machine_functions_reused = prepared.reused;
     }
     if (options.mode == .release and (target.eql(.macos_x64) or target.eql(.linux_x64) or target.eql(.windows_x64))) {
         var allocation_span = trace.span(.register_allocation);

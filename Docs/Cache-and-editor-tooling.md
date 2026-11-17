@@ -31,6 +31,13 @@ Named package functions can also reuse lowered IR when their analysis has no
 state to replay, such as asset dependencies, tuple inference, or discovery
 of callback captures and bound methods.
 
+Native Debug builds keep a snapshot of prepared machine functions for each
+entry and target. The cache checks each function's lowered instructions,
+frame and debug positions, with the external ABI table as context. Matching
+functions skip stack-copy cleanup and register placement. Remaining functions
+use the native compilation worker pool on large programs. The snapshot is
+checksummed and published through the same bounded, atomic local cache.
+
 `-n` and `--nocache` bypass reusable compilation entries. `run` still writes
 its private executable under `.silex/run/`; the option forces rebuilding it
 and does not change the command's output location.

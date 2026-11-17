@@ -6,8 +6,13 @@ pub const Error = Allocator.Error || error{InvalidCache};
 
 pub fn encode(allocator: Allocator, value: anytype) Error![]u8 {
     var output: std.ArrayList(u8) = .empty;
-    try writeValue(@TypeOf(value), allocator, &output, value);
+    errdefer output.deinit(allocator);
+    try append(allocator, &output, value);
     return output.toOwnedSlice(allocator);
+}
+
+pub fn append(allocator: Allocator, output: *std.ArrayList(u8), value: anytype) Error!void {
+    try writeValue(@TypeOf(value), allocator, output, value);
 }
 
 pub fn decode(comptime T: type, allocator: Allocator, bytes: []const u8) Error!T {
@@ -22,9 +27,10 @@ fn writeValue(comptime T: type, allocator: Allocator, output: *std.ArrayList(u8)
         .void => {},
         .bool => try output.append(allocator, @intFromBool(value)),
         .int => |info| {
-            if (info.bits % 8 != 0) @compileError("cache integers must occupy complete bytes");
-            var buffer: [@sizeOf(T)]u8 = undefined;
-            std.mem.writeInt(T, &buffer, value, .little);
+            const byte_count = (info.bits + 7) / 8;
+            const Storage = std.meta.Int(info.signedness, byte_count * 8);
+            var buffer: [byte_count]u8 = undefined;
+            std.mem.writeInt(Storage, &buffer, value, .little);
             try output.appendSlice(allocator, &buffer);
         },
         .@"enum" => try writeValue(u32, allocator, output, @intCast(@intFromEnum(value))),
@@ -37,8 +43,13 @@ fn writeValue(comptime T: type, allocator: Allocator, output: *std.ArrayList(u8)
         .pointer => |info| {
             if (info.size != .slice) @compileError("cache pointers must be slices");
             try writeLength(allocator, output, value.len);
-            for (value) |item| try writeValue(info.child, allocator, output, item);
+            if (info.child == u8) {
+                try output.appendSlice(allocator, value);
+            } else {
+                for (value) |item| try writeValue(info.child, allocator, output, item);
+            }
         },
+        .array => |info| for (value) |item| try writeValue(info.child, allocator, output, item),
         .@"struct" => |info| inline for (info.fields) |field| {
             try writeValue(field.type, allocator, output, @field(value, field.name));
         },
@@ -65,9 +76,11 @@ fn readValue(comptime T: type, allocator: Allocator, bytes: []const u8, cursor: 
             else => error.InvalidCache,
         },
         .int => |info| value: {
-            if (info.bits % 8 != 0) @compileError("cache integers must occupy complete bytes");
-            const source = try take(bytes, cursor, @sizeOf(T));
-            break :value std.mem.readInt(T, source[0..@sizeOf(T)], .little);
+            const byte_count = (info.bits + 7) / 8;
+            const Storage = std.meta.Int(info.signedness, byte_count * 8);
+            const source = try take(bytes, cursor, byte_count);
+            const value = std.mem.readInt(Storage, source[0..byte_count], .little);
+            break :value std.math.cast(T, value) orelse error.InvalidCache;
         },
         .@"enum" => |info| value: {
             const raw = try readValue(u32, allocator, bytes, cursor);
@@ -89,8 +102,14 @@ fn readValue(comptime T: type, allocator: Allocator, bytes: []const u8, cursor: 
             if (info.size != .slice) @compileError("cache pointers must be slices");
             const length = try readLength(bytes, cursor);
             if (length > bytes.len - cursor.*) return error.InvalidCache;
+            if (info.child == u8) break :value try allocator.dupe(u8, try take(bytes, cursor, length));
             const result = try allocator.alloc(info.child, length);
             for (result) |*item| item.* = try readValue(info.child, allocator, bytes, cursor);
+            break :value result;
+        },
+        .array => |info| value: {
+            var result: T = undefined;
+            for (&result) |*item| item.* = try readValue(info.child, allocator, bytes, cursor);
             break :value result;
         },
         .@"struct" => |info| value: {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const CacheBinary = @import("CacheBinary.zig");
 const Frontend = @import("Frontend.zig");
 const Debug = @import("Optimize/Debug.zig");
 const DebugNative = @import("DebugNative.zig");
@@ -26,17 +27,23 @@ test "Debug register placement preserves loops addressed locals calls and source
         \\func main() { print(answer()) }
     )).ir;
     const prepared = try Debug.prepare(allocator, original, 1);
-    const lowered = try Lower.simplifyDebugCopies(allocator, try Lower.lower(allocator, prepared));
+    const machine = try Lower.lower(allocator, prepared);
+    const lowered = try Lower.simplifyDebugCopies(allocator, machine);
     var answer: ?usize = null;
     for (prepared.functions, 0..) |function, index| {
         if (std.mem.eql(u8, function.name, "answer")) answer = index;
     }
     for ([_]Target{ .macos_arm64, .macos_x64, .linux_arm64, .linux_x64, .windows_arm64, .windows_x64 }) |target| {
         const allocated = try DebugNative.allocate(allocator, lowered, target);
+        const fused = try DebugNative.prepare(allocator, machine, target, 1, null);
+        try std.testing.expectEqualDeep(allocated, fused.program);
         try std.testing.expect(allocated.debug);
         try std.testing.expectEqual(lowered.functions.len, allocated.functions.len);
         var residents: usize = 0;
         for (allocated.functions, lowered.functions) |function, before| {
+            const encoded = try CacheBinary.encode(allocator, function);
+            const decoded = try CacheBinary.decode(Machine.Function, allocator, encoded);
+            try std.testing.expectEqualDeep(function, decoded);
             try std.testing.expectEqualDeep(before.source_position, function.source_position);
             try std.testing.expectEqual(function.instructions.len, function.instruction_positions.len);
             for (function.register_slots) |slot| if (slot != null) {

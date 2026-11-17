@@ -641,6 +641,12 @@ pub fn build(b: *std.Build) void {
     semantic_cache_command.setCwd(b.path("../.."));
     b.step("test-semantic-package-cache", "Verify semantic package IR reuse across source edits").dependOn(&semantic_cache_command.step);
 
+    const debug_cache_command = b.addSystemCommand(&.{"python3"});
+    debug_cache_command.addFileArg(b.path("Tools/VerifyDebugMachineCache.py"));
+    debug_cache_command.addArtifactArg(executable);
+    debug_cache_command.setCwd(b.path("../.."));
+    b.step("test-debug-machine-cache", "Verify reuse of prepared Debug machine functions").dependOn(&debug_cache_command.step);
+
     const test_case_lifetime_command = b.addSystemCommand(&.{"python3"});
     test_case_lifetime_command.addFileArg(b.path("Tools/VerifyTestCaseLifetime.py"));
     test_case_lifetime_command.addArtifactArg(executable);
@@ -707,6 +713,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&test_command.step);
     test_step.dependOn(&result_call_cli_command.step);
     test_step.dependOn(&semantic_cache_command.step);
+    test_step.dependOn(&debug_cache_command.step);
     test_step.dependOn(&test_case_lifetime_command.step);
     test_step.dependOn(&deep_copy_test_command.step);
     test_step.dependOn(&cycle_test_command.step);
@@ -845,6 +852,7 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&test_command.step);
     check_step.dependOn(&result_call_cli_command.step);
     check_step.dependOn(&semantic_cache_command.step);
+    check_step.dependOn(&debug_cache_command.step);
     check_step.dependOn(&test_case_lifetime_command.step);
     check_step.dependOn(&deep_copy_test_command.step);
     check_step.dependOn(&cycle_test_command.step);
