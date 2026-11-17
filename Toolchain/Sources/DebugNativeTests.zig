@@ -35,8 +35,13 @@ test "Debug register placement preserves loops addressed locals calls and source
     }
     for ([_]Target{ .macos_arm64, .macos_x64, .linux_arm64, .linux_x64, .windows_arm64, .windows_x64 }) |target| {
         const allocated = try DebugNative.allocate(allocator, lowered, target);
-        const fused = try DebugNative.prepare(allocator, machine, target, 1, null);
-        try std.testing.expectEqualDeep(allocated, fused.program);
+        var reused: usize = 0;
+        const fused = try Lower.lowerPreparedDebug(allocator, prepared, &.{}, 1, .{
+            .target = target,
+            .cache = null,
+            .reused = &reused,
+        });
+        try std.testing.expectEqualDeep(allocated, fused);
         try std.testing.expect(allocated.debug);
         try std.testing.expectEqual(lowered.functions.len, allocated.functions.len);
         var residents: usize = 0;

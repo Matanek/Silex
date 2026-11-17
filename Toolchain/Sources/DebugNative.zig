@@ -1,98 +1,72 @@
 const std = @import("std");
-const Cache = @import("DebugNativeCache.zig");
-const Lower = @import("Arm64/Lower.zig");
 const Machine = @import("Arm64/Machine.zig");
 const Arm64Registers = @import("Arm64/RegisterAllocation.zig");
 const X64Registers = @import("X64/RegisterAllocation.zig");
 const Target = @import("Target.zig").Target;
+const StackCopyForwarding = @import("Arm64/StackCopyForwarding.zig");
+const DeadCopyLeaves = @import("Arm64/DeadCopyLeaves.zig");
 const Workers = @import("Workers.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const CacheOptions = Cache.Options;
-pub const Preparation = struct {
-    program: Machine.Program,
-    reused: usize,
-};
+pub fn simplifyFunction(allocator: Allocator, function: Machine.Function) Machine.Error!Machine.Function {
+    const forwarded = try StackCopyForwarding.optimize(allocator, function);
+    return DeadCopyLeaves.optimize(allocator, forwarded);
+}
 
-pub fn prepare(
+pub fn preparePending(
     allocator: Allocator,
-    program: Machine.Program,
+    functions: []Machine.Function,
+    pending: []const bool,
     target: Target,
+    externals: []const Machine.ExternalFunction,
     worker_count: u16,
-    options: ?CacheOptions,
-) Machine.Error!Preparation {
-    var temporary = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer temporary.deinit();
-    var cache = if (options) |value| Cache.Session.open(temporary.allocator(), value, program, target) catch null else null;
-    var result = program;
-    const functions = try allocator.alloc(Machine.Function, program.functions.len);
-    const pending = try temporary.allocator().alloc(bool, functions.len);
-    @memset(pending, true);
-    var reused: usize = 0;
-    for (program.functions, 0..) |function, index| {
-        const session = if (cache) |*session| session else break;
-        const prepared = session.reuse(allocator, index, function) catch {
-            // A partial cache is still useful to this compilation, but should
-            // never be published as the complete set of prepared functions.
-            cache = null;
-            break;
+) Machine.Error!void {
+    const count = Workers.selectedCount(functions.len, worker_count);
+    const chunk = std.math.divCeil(usize, functions.len, count) catch unreachable;
+    var tasks: [Workers.max_count]Work = undefined;
+    for (tasks[0..count], 0..) |*task, index| {
+        const start = index * chunk;
+        const end = @min(start + chunk, functions.len);
+        task.* = .{
+            .allocator = allocator,
+            .functions = functions[start..end],
+            .pending = pending[start..end],
+            .target = target,
+            .externals = externals,
         };
-        if (prepared) |value| {
-            functions[index] = value;
-            pending[index] = false;
-            reused += 1;
-        }
     }
-
-    if (reused != functions.len) {
-        const count = Workers.selectedCount(functions.len, worker_count);
-        const chunk = std.math.divCeil(usize, functions.len, count) catch unreachable;
-        var tasks: [Workers.max_count]Work = undefined;
-        for (tasks[0..count], 0..) |*task, index| {
-            const start = index * chunk;
-            const end = @min(start + chunk, functions.len);
-            task.* = .{
-                .allocator = allocator,
-                .input = program.functions[start..end],
-                .output = functions[start..end],
-                .pending = pending[start..end],
-                .target = target,
-                .externals = program.external_functions,
-            };
-        }
-        Workers.run(Work, tasks[0..count], Work.run);
-        for (tasks[0..count]) |task| if (task.failure) |err| return err;
-    }
-    result.functions = functions;
-    try Machine.validate(result);
-    if (cache) |*session| if (reused != functions.len) session.publish(functions);
-    return .{ .program = result, .reused = reused };
+    Workers.run(Work, tasks[0..count], Work.run);
+    for (tasks[0..count]) |task| if (task.failure) |err| return err;
 }
 
 const Work = struct {
     allocator: Allocator,
-    input: []const Machine.Function,
-    output: []Machine.Function,
+    functions: []Machine.Function,
     pending: []const bool,
     target: Target,
     externals: []const Machine.ExternalFunction,
     failure: ?Machine.Error = null,
 
     fn run(self: *Work) void {
-        for (self.input, self.output, self.pending) |function, *output, pending| {
+        for (self.functions, self.pending) |*function, pending| {
             if (!pending) continue;
-            const simplified = Lower.simplifyDebugFunction(self.allocator, function) catch |err| {
-                self.failure = err;
-                return;
-            };
-            output.* = allocateFunction(self.allocator, simplified, self.target, self.externals) catch |err| {
+            function.* = prepareFunction(self.allocator, function.*, self.target, self.externals) catch |err| {
                 self.failure = err;
                 return;
             };
         }
     }
 };
+
+fn prepareFunction(
+    allocator: Allocator,
+    function: Machine.Function,
+    target: Target,
+    externals: []const Machine.ExternalFunction,
+) Machine.Error!Machine.Function {
+    return allocateFunction(allocator, try simplifyFunction(allocator, function), target, externals);
+}
 
 // Register placement is independent of source-level Debug information.
 // Existing target allocators pin addressed storage and values crossing calls;

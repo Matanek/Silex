@@ -64,7 +64,7 @@ pub fn lower(
     else
         try Lower.lowerWithModeAndBoundaries(allocator, prepared, boundaries, .debug);
     const target = TargetModule.Target.host() orelse return error.UnsupportedHost;
-    return (try DebugNative.prepare(allocator, machine, target, 1, null)).program;
+    return DebugNative.allocate(allocator, try Lower.simplifyDebugCopies(allocator, machine), target);
 }
 
 pub fn execute(

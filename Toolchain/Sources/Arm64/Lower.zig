@@ -3,6 +3,9 @@ const Boundary = @import("../Boundary.zig");
 const Ir = @import("../Ir.zig");
 const CycleAnalysis = @import("../CycleAnalysis.zig");
 const CompilationCache = @import("../CompilationCache.zig");
+const DebugNative = @import("../DebugNative.zig");
+const DebugCache = @import("../DebugNativeCache.zig");
+const Target = @import("../Target.zig").Target;
 const MainBoundary = @import("../MainBoundary.zig");
 const Machine = @import("Machine.zig");
 const RegisterAllocation = @import("RegisterAllocation.zig");
@@ -41,7 +44,7 @@ pub const Mode = enum { debug, release };
 pub fn simplifyDebugCopies(allocator: Allocator, program: Machine.Program) Machine.Error!Machine.Program {
     const functions = try allocator.alloc(Machine.Function, program.functions.len);
     for (program.functions, 0..) |function, index| {
-        functions[index] = try simplifyDebugFunction(allocator, function);
+        functions[index] = try DebugNative.simplifyFunction(allocator, function);
     }
     var result = program;
     result.functions = functions;
@@ -49,17 +52,12 @@ pub fn simplifyDebugCopies(allocator: Allocator, program: Machine.Program) Machi
     return result;
 }
 
-pub fn simplifyDebugFunction(allocator: Allocator, function: Machine.Function) Machine.Error!Machine.Function {
-    const forwarded = try @import("StackCopyForwarding.zig").optimize(allocator, function);
-    return DeadCopyLeaves.optimize(allocator, forwarded);
-}
-
 pub fn lowerWithMode(allocator: Allocator, program: Ir.Program, mode: Mode) Machine.Error!Machine.Program {
-    return lowerInternal(allocator, null, program, &.{}, mode, 1);
+    return lowerInternal(allocator, null, program, &.{}, mode, 1, null);
 }
 
 pub fn lowerCached(allocator: Allocator, io: std.Io, program: Ir.Program, mode: Mode) Machine.Error!Machine.Program {
-    return lowerInternal(allocator, io, program, &.{}, mode, 1);
+    return lowerInternal(allocator, io, program, &.{}, mode, 1, null);
 }
 
 pub fn lowerWithModeAndBoundaries(
@@ -68,7 +66,7 @@ pub fn lowerWithModeAndBoundaries(
     boundaries: []const Boundary.Function,
     mode: Mode,
 ) Machine.Error!Machine.Program {
-    return lowerInternal(allocator, null, program, boundaries, mode, 1);
+    return lowerInternal(allocator, null, program, boundaries, mode, 1, null);
 }
 
 pub fn lowerCachedWithBoundaries(
@@ -78,7 +76,7 @@ pub fn lowerCachedWithBoundaries(
     boundaries: []const Boundary.Function,
     mode: Mode,
 ) Machine.Error!Machine.Program {
-    return lowerInternal(allocator, io, program, boundaries, mode, 1);
+    return lowerInternal(allocator, io, program, boundaries, mode, 1, null);
 }
 
 pub fn lowerCachedWithBoundariesAndWorkers(
@@ -89,7 +87,7 @@ pub fn lowerCachedWithBoundariesAndWorkers(
     mode: Mode,
     worker_count: u16,
 ) Machine.Error!Machine.Program {
-    return lowerInternal(allocator, io, program, boundaries, mode, worker_count);
+    return lowerInternal(allocator, io, program, boundaries, mode, worker_count, null);
 }
 
 pub fn lowerWithBoundariesAndWorkers(
@@ -99,7 +97,7 @@ pub fn lowerWithBoundariesAndWorkers(
     mode: Mode,
     worker_count: u16,
 ) Machine.Error!Machine.Program {
-    return lowerInternal(allocator, null, program, boundaries, mode, worker_count);
+    return lowerInternal(allocator, null, program, boundaries, mode, worker_count, null);
 }
 
 pub fn recommendedWorkerCount(function_count: usize) u16 {
@@ -110,6 +108,23 @@ pub fn selectedWorkerCount(function_count: usize, requested: ?u16) u16 {
     return Workers.selectedCount(function_count, requested);
 }
 
+pub const DebugOptions = struct {
+    target: Target,
+    cache: ?DebugCache.Options,
+    reused: *usize,
+    lowering_reused: ?*usize = null,
+};
+
+pub fn lowerPreparedDebug(
+    allocator: Allocator,
+    program: Ir.Program,
+    boundaries: []const Boundary.Function,
+    worker_count: u16,
+    options: DebugOptions,
+) Machine.Error!Machine.Program {
+    return lowerInternal(allocator, null, program, boundaries, .debug, worker_count, options);
+}
+
 fn lowerInternal(
     allocator: Allocator,
     io: ?std.Io,
@@ -117,59 +132,25 @@ fn lowerInternal(
     boundaries: []const Boundary.Function,
     mode: Mode,
     requested_worker_count: u16,
+    debug: ?DebugOptions,
 ) Machine.Error!Machine.Program {
+    var temporary = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer temporary.deinit();
+    const scratch = temporary.allocator();
+    const string_indices: []DebugCache.Digest = if (debug != null and debug.?.cache != null)
+        try scratch.alloc(DebugCache.Digest, program.functions.len)
+    else
+        &.{};
     var strings = StringTable.init(allocator);
     _ = try strings.intern("\n");
     _ = try strings.intern("true");
     _ = try strings.intern("false");
     _ = try strings.intern("error: ");
-    try collectStrings(allocator, program, &strings);
+    try collectStrings(allocator, program, &strings, string_indices);
     const cycle_capabilities = try CycleAnalysis.analyze(allocator, program);
     defer allocator.free(cycle_capabilities);
 
-    const functions = try allocator.alloc(Machine.Function, program.functions.len);
-    const pending = try allocator.alloc(bool, program.functions.len);
-    @memset(pending, true);
-    if (io) |cache_io| for (program.functions, 0..) |function, index| if (cacheSafe(function)) {
-        const encoded = std.json.Stringify.valueAlloc(allocator, function, .{}) catch continue;
-        const digest = CompilationCache.artifactKey(@tagName(mode), &.{encoded});
-        if (CompilationCache.load(allocator, cache_io, digest, "machine-function")) |payload| {
-            if (std.json.parseFromSliceLeaky(Machine.Function, allocator, payload, .{})) |value| {
-                functions[index] = value;
-                if (mode == .release and functions[index].register_slots.len == 0) {
-                    functions[index] = try allocateRegisters(allocator, functions[index]);
-                }
-                pending[index] = false;
-            } else |_| {}
-        }
-    };
-
-    const worker_count = boundedWorkerCount(requested_worker_count, program.functions.len);
-    if (worker_count == 1) {
-        try lowerRange(allocator, program, cycle_capabilities, &strings, program.functions, functions, pending, mode, 0, program.functions.len);
-    } else {
-        try lowerParallel(allocator, program, cycle_capabilities, &strings, program.functions, functions, pending, mode, worker_count);
-    }
-
-    if (io) |cache_io| for (program.functions, 0..) |function, index| if (pending[index] and cacheSafe(function)) {
-        const encoded = std.json.Stringify.valueAlloc(allocator, function, .{}) catch continue;
-        const digest = CompilationCache.artifactKey(@tagName(mode), &.{encoded});
-        const payload = std.json.Stringify.valueAlloc(allocator, functions[index], .{}) catch continue;
-        CompilationCache.store(allocator, cache_io, digest, "machine-function", payload);
-    };
-
-    for (functions) |*lowered| {
-        if (mode == .release and lowered.register_slots.len == 0) lowered.* = try allocateRegisters(allocator, lowered.*);
-    }
-
     const has_mutex = programUsesMutex(program);
-    const globals = try allocator.alloc(Machine.Global, program.globals.len + @intFromBool(has_mutex));
-    for (program.globals, 0..) |global, index| globals[index] = .{
-        .bits = global.bits,
-        .extra_bits = global.extra_bits,
-        .width = @intCast(try leafCount(program, global.type)),
-    };
-    if (has_mutex) globals[program.globals.len] = .{ .bits = 0, .width = 8 };
     const external_functions = try allocator.alloc(Machine.ExternalFunction, boundaries.len + if (has_mutex) @as(usize, 2) else 0);
     for (boundaries, 0..) |external, index| {
         const arguments = try allocator.alloc(Machine.AbiValue, external.parameters.len);
@@ -198,6 +179,88 @@ fn lowerInternal(
             .signature = .{ .arguments = &.{.read_address}, .result = null },
         };
     }
+    var cache = if (debug) |options| if (options.cache) |cache_options|
+        openDebugCache(scratch, cache_options, program, options.target, cycle_capabilities, external_functions) catch null
+    else
+        null else null;
+
+    const functions = try allocator.alloc(Machine.Function, program.functions.len);
+    const pending = try allocator.alloc(bool, program.functions.len);
+    @memset(pending, true);
+    if (io) |cache_io| for (program.functions, 0..) |function, index| if (cacheSafe(function)) {
+        const encoded = std.json.Stringify.valueAlloc(allocator, function, .{}) catch continue;
+        const digest = CompilationCache.artifactKey(@tagName(mode), &.{encoded});
+        if (CompilationCache.load(allocator, cache_io, digest, "machine-function")) |payload| {
+            if (std.json.parseFromSliceLeaky(Machine.Function, allocator, payload, .{})) |value| {
+                functions[index] = value;
+                if (mode == .release and functions[index].register_slots.len == 0) {
+                    functions[index] = try allocateRegisters(allocator, functions[index]);
+                }
+                pending[index] = false;
+            } else |_| {}
+        }
+    };
+
+    var reused: usize = 0;
+    if (cache != null) for (program.functions, string_indices, 0..) |function, indices, index| {
+        const prepared = cache.?.reuse(allocator, index, function, indices) catch {
+            // Recoverable cache failure leaves the remaining functions pending.
+            cache = null;
+            break;
+        };
+        if (prepared) |value| {
+            functions[index] = value;
+            pending[index] = false;
+            reused += 1;
+        }
+    };
+
+    const worker_count = boundedWorkerCount(requested_worker_count, program.functions.len);
+    if (worker_count == 1) {
+        try lowerRange(allocator, program, cycle_capabilities, &strings, program.functions, functions, pending, mode, 0, program.functions.len);
+    } else {
+        try lowerParallel(allocator, program, cycle_capabilities, &strings, program.functions, functions, pending, mode, worker_count);
+    }
+
+    const lowering_reused = reused;
+    if (cache != null) for (functions, pending, 0..) |function, *needs_preparation, index| {
+        if (!needs_preparation.*) continue;
+        const prepared = cache.?.reuseLowered(allocator, index, function) catch {
+            cache = null;
+            break;
+        };
+        if (prepared) |value| {
+            functions[index] = value;
+            needs_preparation.* = false;
+            reused += 1;
+        }
+    };
+    if (debug) |options| {
+        if (reused != functions.len) {
+            try DebugNative.preparePending(allocator, functions, pending, options.target, external_functions, worker_count);
+        }
+        options.reused.* = reused;
+        if (options.lowering_reused) |output| output.* = lowering_reused;
+    }
+
+    if (io) |cache_io| for (program.functions, 0..) |function, index| if (pending[index] and cacheSafe(function)) {
+        const encoded = std.json.Stringify.valueAlloc(allocator, function, .{}) catch continue;
+        const digest = CompilationCache.artifactKey(@tagName(mode), &.{encoded});
+        const payload = std.json.Stringify.valueAlloc(allocator, functions[index], .{}) catch continue;
+        CompilationCache.store(allocator, cache_io, digest, "machine-function", payload);
+    };
+
+    for (functions) |*lowered| {
+        if (mode == .release and lowered.register_slots.len == 0) lowered.* = try allocateRegisters(allocator, lowered.*);
+    }
+
+    const globals = try allocator.alloc(Machine.Global, program.globals.len + @intFromBool(has_mutex));
+    for (program.globals, 0..) |global, index| globals[index] = .{
+        .bits = global.bits,
+        .extra_bits = global.extra_bits,
+        .width = @intCast(try leafCount(program, global.type)),
+    };
+    if (has_mutex) globals[program.globals.len] = .{ .bits = 0, .width = 8 };
     if (mode == .release) for (functions) |*function| {
         if (function.register_slots.len != 0) continue;
         function.* = try MemorySchedule.optimizeWithExternals(allocator, function.*, external_functions);
@@ -227,6 +290,7 @@ fn lowerInternal(
         .mutex_unlock_function = if (has_mutex) boundaries.len + 1 else null,
     };
     try Machine.validate(result);
+    if (cache) |*session| if (lowering_reused != functions.len) session.publish(functions);
     return result;
 }
 
@@ -319,8 +383,41 @@ fn lowerParallel(
     for (workers[0..count]) |worker| if (worker.failure) |err| return err;
 }
 
-fn collectStrings(allocator: Allocator, program: Ir.Program, strings: *StringTable) Machine.Error!void {
-    for (program.functions) |function| for (function.blocks) |block| {
+fn openDebugCache(
+    allocator: Allocator,
+    options: DebugCache.Options,
+    program: Ir.Program,
+    target: Target,
+    cycle_capabilities: []const bool,
+    externals: []const Machine.ExternalFunction,
+) !DebugCache.Session {
+    const receivers = try allocator.alloc(bool, program.functions.len);
+    for (program.functions, receivers) |function, *receiver| receiver.* = ownsReceiver(program, function);
+    // These tables are indexed by the portable instructions. An exact context
+    // match lets cached machine instructions retain those indices. Only the
+    // receiver ownership fact reads another function's metadata during lowering.
+    return DebugCache.Session.open(allocator, options, target, program.functions.len, externals, .{
+        .structures = program.structures,
+        .enums = program.enums,
+        .function_types = program.function_types,
+        .globals = program.globals,
+        .files = program.files,
+        .cycle_capabilities = cycle_capabilities,
+        .receivers = receivers,
+    });
+}
+
+fn collectStrings(allocator: Allocator, program: Ir.Program, strings: *StringTable, function_indices: []DebugCache.Digest) Machine.Error!void {
+    for (program.functions, 0..) |function, index| {
+        if (function_indices.len != 0) strings.recorded_indices = DebugCache.Blake3.init(.{});
+        try collectFunctionStrings(allocator, program, function, strings);
+        if (strings.recorded_indices) |*indices| indices.final(&function_indices[index]);
+    }
+    strings.recorded_indices = null;
+}
+
+fn collectFunctionStrings(allocator: Allocator, program: Ir.Program, function: Ir.Function, strings: *StringTable) Machine.Error!void {
+    for (function.blocks) |block| {
         for (block.instructions) |instruction| switch (instruction) {
             .constant_str => |constant| _ = try strings.intern(constant.value),
             .constant_bytes => |constant| _ = try strings.intern(constant.value),
@@ -361,22 +458,28 @@ fn collectStrings(allocator: Allocator, program: Ir.Program, strings: *StringTab
             .panic => |panic_value| _ = try strings.intern(try runtimeHeader(allocator, program, panic_value.position, false)),
             else => {},
         }
-    };
+    }
 }
 
 const StringTable = struct {
     values: std.ArrayList([]const u8) = .empty,
     indices: std.StringHashMap(usize),
+    recorded_indices: ?DebugCache.Blake3 = null,
 
     fn init(allocator: Allocator) StringTable {
         return .{ .indices = std.StringHashMap(usize).init(allocator) };
     }
 
     fn intern(self: *StringTable, value: []const u8) Allocator.Error!usize {
-        if (self.indices.get(value)) |existing_index| return existing_index;
-        const index = self.values.items.len;
-        try self.values.append(self.indices.allocator, value);
-        try self.indices.put(value, index);
+        const index = self.indices.get(value) orelse inserted: {
+            const next = self.values.items.len;
+            try self.values.append(self.indices.allocator, value);
+            try self.indices.put(value, next);
+            break :inserted next;
+        };
+        // The current string table owns the bytes. A cached function only
+        // needs each referenced string to occupy the same index as before.
+        if (self.recorded_indices) |*indices| indices.update(std.mem.asBytes(&index));
         return index;
     }
 

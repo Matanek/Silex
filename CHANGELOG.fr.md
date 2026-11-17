@@ -8,7 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
-- Les compilations Debug natives réutilisent le nettoyage des copies et le placement des registres pour les fonctions machine inchangées. Les fonctions à préparer sont réparties entre les travailleurs du compilateur sur les grands programmes.
+- Après une petite édition, le mode Debug natif réutilise les fonctions machine avant leur traduction quand l’IR et ses dépendances correspondent. Le cache conserve un instantané par entrée et par cible, dans son budget existant.
 - Une modification limitée au corps d’une fonction ordinaire peut réutiliser le code déjà analysé des packages tant que les déclarations et les spécialisations qui les concernent restent identiques.
 - Le backend natif écarte les paires SIMD qui combinent un transfert flottant et un calcul. Ces paires pouvaient interrompre la compilation Debug avec `InvalidMachineProgram`.
 

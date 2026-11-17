@@ -83,6 +83,7 @@ pub const Metrics = struct {
     dependency_files: usize = 0,
     machine_functions: usize = 0,
     debug_machine_functions_reused: usize = 0,
+    debug_machine_lowering_reused: usize = 0,
     llvm_units_reused: usize = 0,
     llvm_units_compiled: usize = 0,
     llvm_units_optimized: usize = 0,

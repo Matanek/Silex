@@ -31,12 +31,16 @@ Named package functions can also reuse lowered IR when their analysis has no
 state to replay, such as asset dependencies, tuple inference, or discovery
 of callback captures and bound methods.
 
-Native Debug builds keep a snapshot of prepared machine functions for each
-entry and target. The cache checks each function's lowered instructions,
-frame and debug positions, with the external ABI table as context. Matching
-functions skip stack-copy cleanup and register placement. Remaining functions
-use the native compilation worker pool on large programs. The snapshot is
-checksummed and published through the same bounded, atomic local cache.
+Native Debug builds keep one snapshot of prepared machine functions per
+entry and target. The lookup runs before instruction lowering. It checks the
+prepared portable IR, including source positions, and each function's string
+indices in the current program. Type layouts, ownership facts and external
+signatures are checked as shared context. Matching functions skip instruction
+lowering, stack-copy cleanup and register placement. The current program
+supplies the string table and other data for emission. A function that needs
+lowering can still skip cleanup and register placement when its lowered
+instructions and the external ABI match. Both lookups refer to a single copy
+of the prepared function in the same checksummed, bounded snapshot.
 
 `-n` and `--nocache` bypass reusable compilation entries. `run` still writes
 its private executable under `.silex/run/`; the option forces rebuilding it

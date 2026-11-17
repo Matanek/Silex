@@ -8,7 +8,6 @@ const CliProgress = @import("CliProgress.zig");
 const CompilationCache = @import("CompilationCache.zig");
 const CompilationTrace = @import("CompilationTrace.zig");
 const DebugOptimizer = @import("Optimize/Debug.zig");
-const DebugNative = @import("DebugNative.zig");
 const DataRoot = @import("DataRoot.zig");
 const ProgramScope = @import("ProgramScope.zig");
 const Lower = @import("Arm64/Lower.zig");
@@ -2095,7 +2094,14 @@ fn compileNativeOptions(
     var machine = machine: {
         var lower_span = trace.span(.lowering);
         defer lower_span.finish();
-        break :machine (if (options.cache)
+        break :machine (if (options.mode == .debug)
+            Lower.lowerPreparedDebug(allocator, native_ir, boundaries, worker_count, .{
+                .target = target,
+                .cache = if (options.cache) .{ .io = init.io, .source_path = options.source_path } else null,
+                .reused = &trace.metrics.debug_machine_functions_reused,
+                .lowering_reused = &trace.metrics.debug_machine_lowering_reused,
+            })
+        else if (options.cache)
             Lower.lowerCachedWithBoundariesAndWorkers(allocator, init.io, native_ir, boundaries, lower_mode, worker_count)
         else
             Lower.lowerWithBoundariesAndWorkers(allocator, native_ir, boundaries, lower_mode, worker_count)) catch |err| {
@@ -2103,19 +2109,6 @@ fn compileNativeOptions(
             return 1;
         };
     };
-    if (options.mode == .debug) {
-        var allocation_span = trace.span(.register_allocation);
-        defer allocation_span.finish();
-        const prepared = DebugNative.prepare(allocator, machine, target, worker_count, if (options.cache)
-            .{ .io = init.io, .source_path = options.source_path }
-        else
-            null) catch |err| {
-            std.debug.print("silex: native Debug preparation failed: {t}\n", .{err});
-            return 1;
-        };
-        machine = prepared.program;
-        trace.metrics.debug_machine_functions_reused = prepared.reused;
-    }
     if (options.mode == .release and (target.eql(.macos_x64) or target.eql(.linux_x64) or target.eql(.windows_x64))) {
         var allocation_span = trace.span(.register_allocation);
         defer allocation_span.finish();

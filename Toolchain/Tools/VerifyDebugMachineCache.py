@@ -10,7 +10,8 @@ import tempfile
 
 
 def verify(compiler, root):
-    (root / "Shared.sx").write_text(
+    shared = root / "Shared.sx"
+    shared.write_text(
         """public struct Point {
     let x:float
     let y:float
@@ -45,8 +46,15 @@ public func answer(seed:int) int {
     main.write_text(source.replace("+ 1", "+ 2"))
     edited = run(13, "miss")
     assert 0 < edited["debug_machine_functions_reused"] < edited["machine_functions"], edited
+    assert edited["debug_machine_lowering_reused"] > 0, edited
     run(13, "hit_before_frontend")
     assert run(13, "disabled", extra=("--nocache",))["debug_machine_functions_reused"] == 0
+    shared.write_text(shared.read_text().replace("    let x:float\n    let y:float", "    let y:float\n    let x:float"))
+    layout_edit = run(13, "miss")
+    assert layout_edit["debug_machine_lowering_reused"] == 0, layout_edit
+    assert layout_edit["debug_machine_functions_reused"] > 0, layout_edit
+    main.write_text(source.replace("+ 1", "+ 3"))
+    assert run(14, "miss")["debug_machine_functions_reused"] > 0
 
 
 if __name__ == "__main__":
