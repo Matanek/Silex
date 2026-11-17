@@ -635,6 +635,12 @@ pub fn build(b: *std.Build) void {
     result_call_cli_command.setEnvironmentVariable("SILEX_USER_PACKAGE_ALLOWLIST", "STD");
     b.step("test-result-call-cli", "Verify Result calls in interpreter and native Debug/Release").dependOn(&result_call_cli_command.step);
 
+    const semantic_cache_command = b.addSystemCommand(&.{"python3"});
+    semantic_cache_command.addFileArg(b.path("Tools/VerifySemanticPackageCache.py"));
+    semantic_cache_command.addArtifactArg(executable);
+    semantic_cache_command.setCwd(b.path("../.."));
+    b.step("test-semantic-package-cache", "Verify semantic package IR reuse across source edits").dependOn(&semantic_cache_command.step);
+
     const test_case_lifetime_command = b.addSystemCommand(&.{"python3"});
     test_case_lifetime_command.addFileArg(b.path("Tools/VerifyTestCaseLifetime.py"));
     test_case_lifetime_command.addArtifactArg(executable);
@@ -700,6 +706,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run compiler and Silex language tests");
     test_step.dependOn(&test_command.step);
     test_step.dependOn(&result_call_cli_command.step);
+    test_step.dependOn(&semantic_cache_command.step);
     test_step.dependOn(&test_case_lifetime_command.step);
     test_step.dependOn(&deep_copy_test_command.step);
     test_step.dependOn(&cycle_test_command.step);
@@ -837,6 +844,7 @@ pub fn build(b: *std.Build) void {
     // requested mode without installing it into zig-out/bin.
     check_step.dependOn(&test_command.step);
     check_step.dependOn(&result_call_cli_command.step);
+    check_step.dependOn(&semantic_cache_command.step);
     check_step.dependOn(&test_case_lifetime_command.step);
     check_step.dependOn(&deep_copy_test_command.step);
     check_step.dependOn(&cycle_test_command.step);

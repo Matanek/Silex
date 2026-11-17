@@ -90,6 +90,7 @@ pub fn analyze(self: anytype, builder: anytype, call: Ast.Expression.Call) !Mode
     @constCast(&self.structures[result_index]).fields = metadata;
     @constCast(&self.structures[result_index]).name = try tupleName(self, metadata);
     @constCast(&self.structures[result_index]).tuple_placeholder = false;
+    self.function_analysis_has_side_effects = true;
     const result = try self.newValue(builder, result_type);
     try self.emit(builder, .{ .structure_init = .{
         .result = result,

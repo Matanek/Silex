@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Ast = @import("Ast.zig");
 const Boundary = @import("Boundary.zig");
-const CompilationCache = @import("CompilationCache.zig");
 const CompilationTrace = @import("CompilationTrace.zig");
 const Interface = @import("Interface.zig");
 const GenericSpecializer = @import("Generics/Specializer.zig").Specializer;
@@ -11,6 +10,7 @@ const Ir = @import("Ir.zig");
 const Modules = @import("Modules.zig");
 const Names = @import("Project/Names.zig");
 const Packages = @import("Packages.zig");
+const PackageCacheKey = @import("Project/PackageCacheKey.zig");
 const PackageTestFixtures = @import("Packages/TestFixtures.zig");
 const Reexports = @import("Project/Reexports.zig");
 const TypeAliases = @import("Project/TypeAliases.zig");
@@ -113,7 +113,6 @@ pub const Compiler = struct {
     cache_modules: bool = false,
     cache_packages: bool = false,
     module_cache_directory: []const u8 = ".silex/cache/v4",
-    package_cache_digest: ?[std.crypto.hash.Blake3.digest_length]u8 = null,
     include_tests: bool = false,
     target: TargetModule.Target,
     shadercross_path: ?[]const u8 = null,
@@ -220,32 +219,6 @@ pub const Compiler = struct {
             const files = try self.allocator.alloc([]const u8, self.index.providers.len);
             for (self.index.providers, 0..) |provider, file| files[file] = provider.path;
             self.files = files;
-            if (self.cache_packages) {
-                var package_files: std.ArrayList([]const u8) = .empty;
-                // A dependency generic may be specialized with a project-owned
-                // type. Its generated ownership and field operations therefore
-                // depend on the consumer sources as well as the package that
-                // declares the generic.
-                for (self.index.providers) |provider| {
-                    try package_files.append(self.allocator, provider.path);
-                }
-                // Each entry composes its own reachable module subset. Sharing
-                // one semantic artifact between entries can relocate generated
-                // functions against a context that does not contain their
-                // referenced types.
-                const cache_variant = try std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}:{s}",
-                    .{ self.target.name(), input_path },
-                );
-                self.package_cache_digest = CompilationCache.key(
-                    self.allocator,
-                    self.io,
-                    package_files.items,
-                    if (self.include_tests) "semantic-packages-test" else "semantic-packages",
-                    cache_variant,
-                ) catch null;
-            }
         }
 
         {
@@ -294,7 +267,19 @@ pub const Compiler = struct {
         analyzer.source_files = self.files;
         analyzer.module_scope_roots = self.module_scope_roots;
         analyzer.shadercross_path = self.shadercross_path;
-        analyzer.package_cache_digest = self.package_cache_digest;
+        if (self.cache_packages) {
+            analyzer.package_cache_digest = PackageCacheKey.compute(self, ast);
+            const project_sources = try self.allocator.alloc(?PackageCacheKey.Digest, self.units.len);
+            for (self.index.providers, self.units, project_sources) |provider, unit, *digest| {
+                digest.* = null;
+                if (provider.owner != 0) continue;
+                const source = unit.source orelse continue;
+                var content: PackageCacheKey.Digest = undefined;
+                std.crypto.hash.Blake3.hash(source, &content, .{});
+                digest.* = content;
+            }
+            analyzer.package_cache_project_sources = project_sources;
+        }
         analyzer.trace = self.trace;
         var ir = analyzed: {
             var span = self.traceSpan(.semantic_analysis);

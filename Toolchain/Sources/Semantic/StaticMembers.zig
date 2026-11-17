@@ -137,7 +137,10 @@ fn insideOwnAccessor(self: anytype, owner: []const u8, property: []const u8) boo
 
 pub fn analyzeCall(self: anytype, builder: anytype, structure_index: usize, call: Ast.Expression.Call) !?Model.TypedValue {
     const structure = self.program.structures[structure_index];
-    if (try ShaderAssets.analyze(self, builder, structure_index, call)) |value| return value;
+    if (try ShaderAssets.analyze(self, builder, structure_index, call)) |value| {
+        self.function_analysis_has_side_effects = true;
+        return value;
+    }
     if (call.named_arguments.len != 0) return analyzeNamedCall(self, builder, structure_index, call);
     var candidates: std.ArrayList(usize) = .empty;
     for (structure.methods, 0..) |method, index| {
@@ -972,9 +975,14 @@ fn selectCallable(
     return selected.?;
 }
 
-fn constantFunctionShape(function: Ast.Function) bool {
+pub fn hasConstantFunctionSignature(function: Ast.Function) bool {
     if (function.type_parameters.len != 0 or function.return_mode != .value or !constantType(function.return_type)) return false;
     for (function.parameters) |parameter| if (parameter.mode != .value or !constantType(parameter.type)) return false;
+    return true;
+}
+
+fn constantFunctionShape(function: Ast.Function) bool {
+    if (!hasConstantFunctionSignature(function)) return false;
     if (function.statements.len == 0 or function.statements[function.statements.len - 1] != .return_statement) return false;
     for (function.statements[0 .. function.statements.len - 1]) |statement| switch (statement) {
         .variable_declaration => |declaration| {

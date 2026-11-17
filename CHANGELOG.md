@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- An edit confined to an ordinary function body can reuse previously analyzed package code when the relevant declarations and specializations stay the same.
 - The native backend rejects SIMD pairs that mix a floating-point transfer with an arithmetic operation. These pairs could stop Debug compilation with `InvalidMachineProgram`.
 
 ## [0.48.0] - 2026-11-09

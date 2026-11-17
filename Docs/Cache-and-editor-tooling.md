@@ -15,13 +15,21 @@ entries are misses, and atomic publication prevents readers from observing
 partial data. Native images use target-specific Mach-O, ELF or PE cache
 kinds.
 
-The semantic package cache also records shader sources, their includes, and
-embedded file uses alongside lowered methods. It hashes their current contents
-before reusing the methods: an edit or missing file forces fresh analysis.
-A cache hit restores those dependencies and embedded-file owners into the
-analyzer, so frontend/native cache keys and package resource collection keep
-tracking them across repeated warm builds. This is necessary because reusing a
-lowered method skips the intrinsics that originally read these files.
+The semantic package cache fingerprints the composed and specialized AST.
+Ordinary project function bodies that cannot be evaluated at compile time
+are analyzed again and omitted from this key. Declaration signatures, field
+layouts, defaults, protocol implementations and generated specializations
+remain part of the fingerprint. Cached source locations in an edited project
+file force the affected function to be lowered again.
+
+Cached generated bodies carry their shader sources, includes and embedded
+file uses. The analyzer checks these files before reusing the bodies and
+restores their paths and owners when it skips the intrinsics that read them.
+Source functions discover their own dependencies again, so removing an embed
+from a project function also removes that dependency from the next build.
+Named package functions can also reuse lowered IR when their analysis has no
+state to replay, such as asset dependencies, tuple inference, or discovery
+of callback captures and bound methods.
 
 `-n` and `--nocache` bypass reusable compilation entries. `run` still writes
 its private executable under `.silex/run/`; the option forces rebuilding it

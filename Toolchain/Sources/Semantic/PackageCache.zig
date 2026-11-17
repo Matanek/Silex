@@ -11,9 +11,13 @@ const Types = @import("../Types.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Digest = [std.crypto.hash.Blake3.digest_length]u8;
+pub const Digest = [std.crypto.hash.Blake3.digest_length]u8;
 
-const FileSymbol = struct { owner: []const u8, path: []const u8 };
+const FileSymbol = struct {
+    owner: []const u8,
+    path: []const u8,
+    project_source: ?[]const u8 = null,
+};
 const FunctionTypeSymbol = struct { parameters: []const []const u8, result: []const u8 };
 const FunctionSymbol = struct { name: []const u8, parameters: []const []const u8 };
 const BoundarySymbol = struct {
@@ -44,13 +48,35 @@ const CachedFunction = struct {
     name: []const u8,
     function: Ir.Function,
 };
-const cache_kind = "semantic-package-graph-binary-v6";
+const cache_kind = "semantic-package-graph-binary-v8";
 const Artifact = struct {
     context: Context,
     functions: []const CachedFunction,
-    shader_files: []const []const u8,
-    embedded_file_uses: []const EmbeddedFiles.Use,
+    dependencies: Dependencies,
     asset_digest: []const u8,
+};
+
+pub const Dependencies = struct {
+    shader_files: []const []const u8 = &.{},
+    embedded_file_uses: []const EmbeddedFiles.Use = &.{},
+
+    pub fn restore(self: Dependencies, analyzer: anytype) !void {
+        for (self.shader_files) |path| {
+            var known = false;
+            for (analyzer.shader_files.items) |existing| known = known or std.mem.eql(u8, existing, path);
+            if (!known) try analyzer.shader_files.append(analyzer.allocator, path);
+        }
+        for (self.embedded_file_uses) |use| {
+            var known_path = false;
+            for (analyzer.embedded_files.items) |existing| known_path = known_path or std.mem.eql(u8, existing, use.path);
+            if (!known_path) try analyzer.embedded_files.append(analyzer.allocator, use.path);
+            var known_use = false;
+            for (analyzer.embedded_file_uses.items) |existing| {
+                known_use = known_use or (std.mem.eql(u8, existing.owner, use.owner) and std.mem.eql(u8, existing.path, use.path));
+            }
+            if (!known_use) try analyzer.embedded_file_uses.append(analyzer.allocator, use);
+        }
+    }
 };
 
 fn assetDigest(allocator: Allocator, io: Io, shaders: []const []const u8, embedded: []const EmbeddedFiles.Use) !Digest {
@@ -88,6 +114,7 @@ pub const Session = struct {
     target: []const u8,
     packages: Packages.Graph,
     files: []const []const u8,
+    project_sources: []const ?Digest,
     program: Ast.Program,
     structures: []const Ir.Structure,
     enums: []const Ir.Enum,
@@ -96,6 +123,7 @@ pub const Session = struct {
     boundaries: []const Boundary.Function,
     generated_keys: []const ?[]const u8,
     loaded: ?Artifact,
+    function_index: std.StringHashMapUnmanaged(?usize) = .empty,
     relocation: ?Relocation = null,
     function_hits: usize = 0,
     function_misses: usize = 0,
@@ -109,6 +137,7 @@ pub const Session = struct {
         target: []const u8,
         packages: Packages.Graph,
         files: []const []const u8,
+        project_sources: []const ?Digest,
         program: Ast.Program,
         structures: []const Ir.Structure,
         enums: []const Ir.Enum,
@@ -126,6 +155,7 @@ pub const Session = struct {
             .target = target,
             .packages = packages,
             .files = files,
+            .project_sources = project_sources,
             .program = program,
             .structures = structures,
             .enums = enums,
@@ -138,7 +168,7 @@ pub const Session = struct {
         if (session.loaded) |artifact| {
             // Reusing a lowered method skips file-reading intrinsics, including
             // shader compilation. Its embedded constants require their own key.
-            const current_assets = assetDigest(allocator, io, artifact.shader_files, artifact.embedded_file_uses) catch {
+            const current_assets = assetDigest(allocator, io, artifact.dependencies.shader_files, artifact.dependencies.embedded_file_uses) catch {
                 session.loaded = null;
                 return session;
             };
@@ -154,79 +184,61 @@ pub const Session = struct {
                 session.loaded = null;
                 return session;
             };
+            for (artifact.functions, 0..) |cached, index| {
+                const entry = try session.function_index.getOrPut(allocator, cached.name);
+                entry.value_ptr.* = if (entry.found_existing) null else index;
+            }
         }
         return session;
     }
 
     pub fn restoreDependencies(self: Session, analyzer: anytype) !void {
         const artifact = self.loaded orelse return;
-        for (artifact.shader_files) |path| {
-            var known = false;
-            for (analyzer.shader_files.items) |existing| known = known or std.mem.eql(u8, existing, path);
-            if (!known) try analyzer.shader_files.append(self.allocator, path);
-        }
-        for (artifact.embedded_file_uses) |use| {
-            var known_path = false;
-            for (analyzer.embedded_files.items) |existing| known_path = known_path or std.mem.eql(u8, existing, use.path);
-            if (!known_path) try analyzer.embedded_files.append(self.allocator, use.path);
-            var known_use = false;
-            for (analyzer.embedded_file_uses.items) |existing| {
-                known_use = known_use or (std.mem.eql(u8, existing.owner, use.owner) and std.mem.eql(u8, existing.path, use.path));
-            }
-            if (!known_use) try analyzer.embedded_file_uses.append(self.allocator, use);
-        }
+        try artifact.dependencies.restore(analyzer);
     }
 
-    pub fn loadGenerated(self: *Session, key: []const u8, current_name: []const u8) ?Ir.Function {
+    pub fn loadFunction(self: *Session, key: []const u8, current_name: []const u8) ?Ir.Function {
         const artifact = self.loaded orelse {
             self.function_misses += 1;
             return null;
         };
-        if (self.relocation == null) {
+        const entry = self.function_index.fetchRemove(key);
+        const index = (if (entry) |cached| cached.value else null) orelse {
             self.function_misses += 1;
             return null;
+        };
+        var value = artifact.functions[index].function;
+        if (!(relocateFunction(self, artifact.context, &value) catch false)) {
+            self.relocation_failures += 1;
+            return null;
         }
-        for (artifact.functions) |cached| {
-            if (!std.mem.eql(u8, cached.name, key)) continue;
-            var value = cached.function;
-            if (!(relocateFunction(self, artifact.context, &value) catch false)) {
-                self.relocation_failures += 1;
-                return null;
-            }
-            value.name = current_name;
-            self.function_hits += 1;
-            return value;
-        }
-        self.function_misses += 1;
-        return null;
+        value.name = current_name;
+        self.function_hits += 1;
+        return value;
     }
 
-    pub fn storeGenerated(
+    pub fn storeFunctions(
         self: *Session,
+        source_functions: []const ?Ir.Function,
+        source_keys: []const ?[]const u8,
         generated_functions: []const Ir.Function,
-        generated_keys: []const ?[]const u8,
-        shader_files: []const []const u8,
-        embedded_file_uses: []const EmbeddedFiles.Use,
+        dependencies: Dependencies,
     ) void {
-        if (generated_functions.len != generated_keys.len) return;
         const context = self.buildContext() catch return;
         var functions: std.ArrayList(CachedFunction) = .empty;
-        for (generated_functions, generated_keys) |function, optional_key| {
-            const key = optional_key orelse continue;
-            if (!knownFunctionReferences(function, self.program, self.generated_keys)) continue;
-            functions.append(self.allocator, .{
-                .name = key,
-                .function = function,
-            }) catch return;
+        for (source_functions, source_keys) |function, key| {
+            self.appendCacheable(&functions, key, function.?) catch return;
+        }
+        for (generated_functions, self.generated_keys) |function, key| {
+            self.appendCacheable(&functions, key, function) catch return;
         }
         if (functions.items.len == 0) return;
         self.functions_stored = functions.items.len;
-        const asset_digest = assetDigest(self.allocator, self.io, shader_files, embedded_file_uses) catch return;
+        const asset_digest = assetDigest(self.allocator, self.io, dependencies.shader_files, dependencies.embedded_file_uses) catch return;
         const artifact = Artifact{
             .context = context,
             .functions = functions.items,
-            .shader_files = shader_files,
-            .embedded_file_uses = embedded_file_uses,
+            .dependencies = dependencies,
             .asset_digest = &asset_digest,
         };
         const payload = CacheBinary.encode(self.allocator, artifact) catch return;
@@ -234,9 +246,16 @@ pub const Session = struct {
         CompilationCache.store(self.allocator, self.io, digest, cache_kind, payload);
     }
 
+    fn appendCacheable(self: Session, functions: *std.ArrayList(CachedFunction), key: ?[]const u8, function: Ir.Function) !void {
+        const name = key orelse return;
+        if (knownFunctionReferences(function, self.program, self.generated_keys)) {
+            try functions.append(self.allocator, .{ .name = name, .function = function });
+        }
+    }
+
     fn buildContext(self: Session) !Context {
         const files = try self.allocator.alloc(FileSymbol, self.files.len);
-        for (self.files, 0..) |file, index| files[index] = try self.fileSymbol(file);
+        for (self.files, 0..) |file, index| files[index] = try self.fileSymbol(file, index);
         const structures = try self.allocator.alloc([]const u8, self.structures.len);
         for (self.structures, 0..) |structure, index| structures[index] = structure.name;
         const enums = try self.allocator.alloc([]const u8, self.enums.len);
@@ -289,7 +308,8 @@ pub const Session = struct {
         };
     }
 
-    fn fileSymbol(self: Session, file: []const u8) !FileSymbol {
+    fn fileSymbol(self: Session, file: []const u8, index: usize) !FileSymbol {
+        if (self.project_sources[index]) |*digest| return .{ .owner = "<project>", .path = file, .project_source = digest };
         for (self.packages.packages) |package| {
             const relative = std.fs.path.relative(self.allocator, ".", null, package.root, file) catch continue;
             if (std.mem.startsWith(u8, relative, "..")) continue;
@@ -471,7 +491,9 @@ fn relocateFunction(session: *Session, old: Context, function: *Ir.Function) !bo
                     implementation.function = mapFunction(session, old, implementation.function) orelse return false;
                 }
             },
-            .assert => |*value| if (!(try relocatePosition(session, old, &value.position))) return false,
+            inline .collection_load, .collection_reference, .collection_replace, .list_edit, .assert => |*value| {
+                if (!(try relocatePosition(session, old, &value.position))) return false;
+            },
             else => {},
         };
     }
@@ -571,8 +593,14 @@ fn relocateOptionalPosition(session: *Session, old: Context, position: *?Source.
 }
 
 fn relocatePosition(session: *Session, old: Context, position: *Source.Position) !bool {
-    _ = old;
-    position.file = mapIndex(session.relocation.?.files, position.file) orelse return false;
+    const current_file = mapIndex(session.relocation.?.files, position.file) orelse return false;
+    if (old.files[position.file].project_source) |previous| {
+        // The graph key admits edits to runtime bodies, including edits which
+        // shift source coordinates in the rest of the file.
+        const current = session.project_sources[current_file] orelse return false;
+        if (!std.mem.eql(u8, previous, &current)) return false;
+    }
+    position.file = current_file;
     return true;
 }
 
@@ -601,7 +629,7 @@ fn stableFunctionReference(program: Ast.Program, generated_keys: []const ?[]cons
     return generated_index < generated_keys.len and generated_keys[generated_index] != null;
 }
 
-pub fn generatedKey(
+pub fn functionKey(
     allocator: Allocator,
     packages: Packages.Graph,
     files: []const []const u8,
@@ -619,7 +647,7 @@ pub fn generatedKey(
     return std.fmt.allocPrint(allocator, "{s}:{s}:{s}:{d}:{s}", .{ package_name, kind, relative, position.offset, identity }) catch null;
 }
 
-test "generated package keys are stable and reject project files" {
+test "package function keys are stable and reject project files" {
     const packages = [_]Packages.Package{
         .{
             .name = null,
@@ -646,11 +674,11 @@ test "generated package keys are stable and reject project files" {
         "/workspace/Packages/Math/Module/Vector.sx",
     };
     const position: Source.Position = .{ .file = 1, .offset = 42, .line = 3, .column = 5 };
-    const key = generatedKey(std.testing.allocator, graph, &files, 1, position, "method", "Math.Vector") orelse return error.TestUnexpectedResult;
+    const key = functionKey(std.testing.allocator, graph, &files, 1, position, "method", "Math.Vector") orelse return error.TestUnexpectedResult;
     defer std.testing.allocator.free(key);
     try std.testing.expectEqualStrings("Math:method:Module" ++ std.fs.path.sep_str ++ "Vector.sx:42:Math.Vector", key);
-    try std.testing.expect(generatedKey(std.testing.allocator, graph, &files, 0, position, "method", "App") == null);
-    try std.testing.expect(generatedKey(std.testing.allocator, graph, &files, 1, .{ .file = 0, .offset = 1, .line = 1, .column = 1 }, "method", "App") == null);
+    try std.testing.expect(functionKey(std.testing.allocator, graph, &files, 0, position, "method", "App") == null);
+    try std.testing.expect(functionKey(std.testing.allocator, graph, &files, 1, .{ .file = 0, .offset = 1, .line = 1, .column = 1 }, "method", "App") == null);
 }
 
 test "only stable package and planned generated function references are cacheable" {

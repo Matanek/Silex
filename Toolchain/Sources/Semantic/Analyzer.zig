@@ -105,7 +105,9 @@ pub const Analyzer = struct {
     shader_files: std.ArrayList([]const u8) = .empty,
     embedded_files: std.ArrayList([]const u8) = .empty,
     embedded_file_uses: std.ArrayList(EmbeddedFiles.Use) = .empty,
-    package_cache_digest: ?[std.crypto.hash.Blake3.digest_length]u8 = null,
+    package_cache_digest: ?PackageCache.Digest = null,
+    package_cache_project_sources: []const ?PackageCache.Digest = &.{},
+    function_analysis_has_side_effects: bool = false,
     trace: ?*CompilationTrace.Reporter = null,
     package_functions_reused: usize = 0,
     package_function_misses: usize = 0,
@@ -168,7 +170,7 @@ pub const Analyzer = struct {
             if (structure.is_protocol) continue;
             for (structure.constructors) |constructor| {
                 const key = if (package_cache_enabled and constructor.specialization_file == null)
-                    PackageCache.generatedKey(self.allocator, self.packages.?, self.source_files, structure.owner, constructor.position, "constructor", structure.name)
+                    PackageCache.functionKey(self.allocator, self.packages.?, self.source_files, structure.owner, constructor.position, "constructor", structure.name)
                 else
                     null;
                 try generated_keys.append(self.allocator, key);
@@ -180,7 +182,7 @@ pub const Analyzer = struct {
                 const key = if (package_cache_enabled and structure.owner != 0 and method.specialization_file == null)
                     // Generated helpers may share a source position with the
                     // public method they were derived from, but not its body.
-                    PackageCache.generatedKey(self.allocator, self.packages.?, self.source_files, method.owner, method.position, "method", try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ structure.name, method.name }))
+                    PackageCache.functionKey(self.allocator, self.packages.?, self.source_files, method.owner, method.position, "method", try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ structure.name, method.name }))
                 else
                     null;
                 try generated_keys.append(self.allocator, key);
@@ -188,14 +190,14 @@ pub const Analyzer = struct {
         }
         for (program.structures) |structure| if (structure.drop) |drop| {
             const key = if (package_cache_enabled and structure.owner != 0 and std.mem.indexOfScalar(u8, structure.name, '<') == null)
-                PackageCache.generatedKey(self.allocator, self.packages.?, self.source_files, structure.owner, drop.position, "drop", structure.name)
+                PackageCache.functionKey(self.allocator, self.packages.?, self.source_files, structure.owner, drop.position, "drop", structure.name)
             else
                 null;
             try generated_keys.append(self.allocator, key);
         };
         for (program.structures) |structure| if (structure.is_class and !structure.is_static) {
             const key = if (package_cache_enabled and structure.owner != 0 and std.mem.indexOfScalar(u8, structure.name, '<') == null)
-                PackageCache.generatedKey(self.allocator, self.packages.?, self.source_files, structure.owner, structure.position, "fields", structure.name)
+                PackageCache.functionKey(self.allocator, self.packages.?, self.source_files, structure.owner, structure.position, "fields", structure.name)
             else
                 null;
             try generated_keys.append(self.allocator, key);
@@ -214,6 +216,7 @@ pub const Analyzer = struct {
                 semantic_target.name(),
                 self.packages.?,
                 self.source_files,
+                self.package_cache_project_sources,
                 program,
                 self.structures,
                 self.enums,
@@ -223,21 +226,59 @@ pub const Analyzer = struct {
                 generated_keys.items,
             ) catch null else null;
         };
-        if (package_cache) |cache| try cache.restoreDependencies(self);
         const source_functions = try self.allocator.alloc(?Ir.Function, program.functions.len);
         @memset(source_functions, null);
+        const source_keys: []?[]const u8 = if (package_cache != null)
+            try self.allocator.alloc(?[]const u8, program.functions.len)
+        else
+            &.{};
+        @memset(source_keys, null);
         {
             var span = self.traceSpan(.semantic_source_functions);
             defer span.finish();
             for (program.functions, 0..) |function, function_id| {
-                if (!function.is_anonymous) source_functions[function_id] = try self.analyzeFunction(function_id, function);
+                if (function.is_anonymous) continue;
+                const key = if (package_cache_enabled and function.specialization_file == null and
+                    function.intrinsic == null and function.protocol_body == null and !function.is_test)
+                    PackageCache.functionKey(self.allocator, self.packages.?, self.source_files, function.owner, function.position, "function", function.name)
+                else
+                    null;
+                if (key) |cache_key| if (package_cache) |*cache| {
+                    var relocation_span = self.traceSpan(.package_cache_relocation);
+                    defer relocation_span.finish();
+                    if (cache.loadFunction(cache_key, function.name)) |cached| {
+                        source_functions[function_id] = cached;
+                        source_keys[function_id] = cache_key;
+                        continue;
+                    }
+                };
+                const bound_methods_before = self.bound_methods.items.len;
+                self.function_analysis_has_side_effects = false;
+                source_functions[function_id] = try self.analyzeFunction(function_id, function);
+                // Asset reads, callback discovery and inferred layouts must
+                // happen again when the lowered function cannot replay them.
+                if (package_cache != null and !self.function_analysis_has_side_effects and bound_methods_before == self.bound_methods.items.len) {
+                    source_keys[function_id] = key;
+                }
             }
         }
         var generated_functions: std.ArrayList(Ir.Function) = .empty;
         var generated_index: usize = 0;
+        var generated_dependencies: PackageCache.Dependencies = .{};
         {
             var span = self.traceSpan(.semantic_generated_functions);
             defer span.finish();
+            // Only dependencies read while lowering generated bodies belong in
+            // their cache. Source functions may add or remove assets on edits.
+            const source_shaders = self.shader_files;
+            const source_embedded_files = self.embedded_files;
+            const source_embedded_uses = self.embedded_file_uses;
+            if (package_cache) |cache| {
+                self.shader_files = .empty;
+                self.embedded_files = .empty;
+                self.embedded_file_uses = .empty;
+                try cache.restoreDependencies(self);
+            }
             {
                 var constructor_span = self.traceSpan(.semantic_constructors);
                 defer constructor_span.finish();
@@ -250,7 +291,7 @@ pub const Analyzer = struct {
                         const cached = if (key) |cache_key| if (package_cache) |*cache| cached: {
                             var relocation_span = self.traceSpan(.package_cache_relocation);
                             defer relocation_span.finish();
-                            break :cached cache.loadGenerated(cache_key, name);
+                            break :cached cache.loadFunction(cache_key, name);
                         } else null else null;
                         try generated_functions.append(
                             self.allocator,
@@ -274,7 +315,7 @@ pub const Analyzer = struct {
                         const cached = if (key) |cache_key| if (package_cache) |*cache| cached: {
                             var relocation_span = self.traceSpan(.package_cache_relocation);
                             defer relocation_span.finish();
-                            break :cached cache.loadGenerated(cache_key, name);
+                            break :cached cache.loadFunction(cache_key, name);
                         } else null else null;
                         try generated_functions.append(
                             self.allocator,
@@ -294,7 +335,7 @@ pub const Analyzer = struct {
                     const cached = if (key) |cache_key| if (package_cache) |*cache| cached: {
                         var relocation_span = self.traceSpan(.package_cache_relocation);
                         defer relocation_span.finish();
-                        break :cached cache.loadGenerated(cache_key, name);
+                        break :cached cache.loadFunction(cache_key, name);
                     } else null else null;
                     try generated_functions.append(self.allocator, cached orelse try Resources.analyzeDrop(self, nominal, structure, drop));
                 };
@@ -310,7 +351,7 @@ pub const Analyzer = struct {
                     const cached = if (key) |cache_key| if (package_cache) |*cache| cached: {
                         var relocation_span = self.traceSpan(.package_cache_relocation);
                         defer relocation_span.finish();
-                        break :cached cache.loadGenerated(cache_key, name);
+                        break :cached cache.loadFunction(cache_key, name);
                     } else null else null;
                     try generated_functions.append(self.allocator, cached orelse try Resources.analyzeClassFields(self, nominal, structure));
                 };
@@ -331,6 +372,16 @@ pub const Analyzer = struct {
                 for (self.bound_methods.items) |bound| {
                     try generated_functions.append(self.allocator, try BoundMethods.analyze(self, bound));
                 }
+            }
+            if (package_cache != null) {
+                generated_dependencies = .{
+                    .shader_files = self.shader_files.items,
+                    .embedded_file_uses = self.embedded_file_uses.items,
+                };
+                self.shader_files = source_shaders;
+                self.embedded_files = source_embedded_files;
+                self.embedded_file_uses = source_embedded_uses;
+                try generated_dependencies.restore(self);
             }
         }
         const analyzed: Ir.Program = finalized: {
@@ -367,7 +418,7 @@ pub const Analyzer = struct {
                 {
                     var cache_span = self.traceSpan(.package_cache_write);
                     defer cache_span.finish();
-                    cache.storeGenerated(generated_functions.items[0..generated_keys.items.len], generated_keys.items, self.shader_files.items, self.embedded_file_uses.items);
+                    cache.storeFunctions(source_functions, source_keys, generated_functions.items[0..generated_keys.items.len], generated_dependencies);
                 }
                 self.package_functions_reused = cache.function_hits;
                 self.package_function_misses = cache.function_misses;
@@ -734,6 +785,7 @@ pub const Analyzer = struct {
         function_id: Ir.FunctionId,
     ) AnalyzeError![]const Ir.ValueId {
         if (function_id >= self.program.functions.len or !self.program.functions[function_id].is_anonymous) return &.{};
+        self.function_analysis_has_side_effects = true;
         if (self.anonymous_access[function_id] == null) {
             self.anonymous_access[function_id] = .{
                 .member = self.member_context,
@@ -1619,7 +1671,10 @@ pub const Analyzer = struct {
         if (call.receiver == null and std.mem.eql(u8, call.name, "reflect")) return try Reflection.analyze(self, builder, call);
         if (call.receiver == null and std.mem.eql(u8, call.name, "map_error")) return Try.finishCall(self, builder, call, try MapError.analyze(self, builder, call));
         if (call.receiver == null and std.mem.eql(u8, call.name, "round_float")) return Try.finishCall(self, builder, call, try RoundedFloats.analyze(self, builder, call));
-        if (try EmbeddedFiles.analyze(self, builder, call)) |value| return value;
+        if (try EmbeddedFiles.analyze(self, builder, call)) |value| {
+            self.function_analysis_has_side_effects = true;
+            return value;
+        }
         if (call.receiver == null and std.mem.eql(u8, call.name, "C.call")) {
             return Try.finishCall(self, builder, call, try Interop.analyzeIntrinsic(self, builder, call));
         }

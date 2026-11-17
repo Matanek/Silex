@@ -87,6 +87,7 @@ pub fn analyzeLiteral(
         @constCast(&self.structures[placeholder]).name = target.name;
     }
     @constCast(&self.structures[literal.placeholder_type.structureIndex().?]).tuple_placeholder = false;
+    self.function_analysis_has_side_effects = true;
     const result_type = if (expected) |value| value else literal.placeholder_type;
     const result = try self.newValue(builder, result_type);
     try self.emit(builder, .{ .structure_init = .{
