@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- Cascaded system registrations resolve named callbacks in their declaring module when another module exposes the same function name.
 - Shader reflection and target code generation reuse one SPIR-V compilation per HLSL stage.
 - HLSL compilation can overlap semantic analysis, reducing the frontend's wait without storing any additional shader artifacts.
 - HLSL compilation runs shader reflection and code generation concurrently within the configured worker limit. Temporary Shadercross outputs are removed after reading.

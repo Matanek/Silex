@@ -1906,6 +1906,11 @@ pub const Compiler = struct {
                         method.type_arguments = type_arguments;
                         for (method.arguments) |argument| try self.rewriteExpression(module, argument, type_map);
                         for (method.named_arguments) |argument| try self.rewriteExpression(module, argument.value, type_map);
+                        if ((std.mem.eql(u8, method.name, "add_system") or std.mem.eql(u8, method.name, "add_after_system")) and
+                            method.arguments.len >= 2 and method.arguments.len <= 3 and method.arguments[1].value == .identifier)
+                        {
+                            try self.qualifyFunctionReference(module, &method.arguments[1].value.identifier);
+                        }
                     },
                     .field_assignment => |field| try self.rewriteExpression(module, field.value, type_map),
                 };

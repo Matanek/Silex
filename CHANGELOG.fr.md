@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- Les enregistrements de systèmes en cascade résolvent leurs fonctions dans le module déclarant quand un autre module expose le même nom.
 - La réflexion et la génération du code cible partagent une seule compilation SPIR-V par étape HLSL.
 - La compilation HLSL peut se poursuivre pendant l’analyse sémantique. Les sorties intermédiaires des shaders restent temporaires.
 - La compilation HLSL lance en parallèle la réflexion et la génération des shaders, dans la limite des travailleurs configurés. Les sorties temporaires de Shadercross sont supprimées après lecture.

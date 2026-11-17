@@ -2294,3 +2294,49 @@ test "compose public raw enums across modules" {
         try std.testing.expectEqual(Types.Type.int, interface.enums[0].raw_type.?);
     }
 }
+
+test "cascade registration qualifies a local callback before package-visible homonyms" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.writeFile(std.testing.io, .{
+        .sub_path = "Other.sx",
+        .data = "package func mount() int { return 9 }\npackage func activate() { assert(mount() == 9) }",
+    });
+    try temporary.dir.writeFile(std.testing.io, .{
+        .sub_path = "Scene.sx",
+        .data =
+        \\use Other
+        \\class Host {
+        \\    func add_system(stage:int, callback:func() int) { print(callback()) }
+        \\    func add_after_system(stage:int, callback:func() int) { print(callback()) }
+        \\}
+        \\func mount() int { return 42 }
+        \\package func run() {
+        \\    Other.activate()
+        \\    Host() ..add_system(0, mount) ..add_after_system(0, mount)
+        \\}
+        ,
+    });
+    try temporary.dir.writeFile(std.testing.io, .{
+        .sub_path = "Main.sx",
+        .data = "use Scene\nfunc main() { Scene.run() }",
+    });
+    const input = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &temporary.sub_path, "Main.sx" });
+    var compiler = Compiler.init(allocator, std.testing.io);
+    const compilation = try compiler.compile(input);
+    const result = try @import("../Interpreter.zig").runCapture(allocator, compilation.ir);
+    try std.testing.expectEqualStrings("42\n42\n", result.stdout);
+    var found = false;
+    for (compilation.ast.functions) |function| {
+        if (!std.mem.eql(u8, function.name, "Scene.run")) continue;
+        const cascade = function.statements[1].expression_statement.value.cascade;
+        for (cascade.operations) |operation| {
+            try std.testing.expectEqualStrings("Scene.mount", operation.method_call.arguments[1].value.identifier);
+        }
+        found = true;
+    }
+    try std.testing.expect(found);
+}
