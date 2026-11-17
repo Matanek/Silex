@@ -102,6 +102,7 @@ pub const Analyzer = struct {
     io: ?std.Io = null,
     source_files: []const []const u8 = &.{},
     shadercross_path: ?[]const u8 = null,
+    shader_worker_count: u16 = 1,
     shader_files: std.ArrayList([]const u8) = .empty,
     embedded_files: std.ArrayList([]const u8) = .empty,
     embedded_file_uses: std.ArrayList(EmbeddedFiles.Use) = .empty,

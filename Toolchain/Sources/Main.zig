@@ -2904,6 +2904,7 @@ fn configureShaderCompiler(
     environment: *const std.process.Environ.Map,
 ) !void {
     compiler.shadercross_path = try shaderCompilerPath(allocator, environment);
+    compiler.shader_worker_count = compilationWorkerCount(environment, Lower.parallel_function_threshold);
 }
 
 fn shaderCompilerPath(

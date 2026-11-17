@@ -31,6 +31,7 @@ pub const Phase = enum(u8) {
     semantic_preparation,
     semantic_validation,
     semantic_source_functions,
+    shader_compilation,
     semantic_generated_functions,
     semantic_constructors,
     semantic_methods,

@@ -5,12 +5,38 @@ const Model = @import("Semantic/Model.zig");
 const Optionals = @import("Semantic/Optionals.zig");
 const Source = @import("Source.zig");
 const Target = @import("Target.zig").Target;
+const Workers = @import("Workers.zig");
 
 const graphics_program = "GFX.GPU.Pipelines.ShaderProgram";
 const compute_program = "GFX.GPU.Pipelines.ComputeProgram";
 
 const Stage = enum { vertex, fragment, compute };
-const Format = enum { msl, spirv, dxil };
+const Output = enum {
+    reflection,
+    msl,
+    spirv,
+    dxil,
+
+    fn destination(self: Output) []const u8 {
+        return switch (self) {
+            .reflection => "JSON",
+            .msl => "MSL",
+            .spirv => "SPIRV",
+            .dxil => "DXIL",
+        };
+    }
+
+    fn extension(self: Output) []const u8 {
+        return switch (self) {
+            .reflection => "json",
+            .msl => "msl",
+            .spirv => "spv",
+            .dxil => "dxil",
+        };
+    }
+};
+const max_jobs = 6;
+const Request = struct { stage: Stage, entry: []const u8, output: Output };
 
 const GraphicsReflection = struct {
     samplers: i64 = 0,
@@ -38,7 +64,6 @@ const Origin = struct {
 };
 
 const Input = struct {
-    bytes: []const u8,
     path: []const u8,
     include_directory: []const u8,
     origin: Origin,
@@ -85,30 +110,39 @@ fn analyzeGraphics(self: anytype, builder: anytype, structure_index: usize, call
     if (vertex_entry.len == 0) return self.fail(call.name_position, "HLSL vertex entry point cannot be empty");
     if (fragment_entry.len == 0) return self.fail(call.name_position, "HLSL fragment entry point cannot be empty");
 
-    const vertex_reflection = try reflectGraphics(self, input, .vertex, vertex_entry);
-    const fragment_reflection = try reflectGraphics(self, input, .fragment, fragment_entry);
+    const formats = targetOutputs(self.target orelse Target.macos_arm64);
+    var requests: [max_jobs]Request = undefined;
+    requests[0] = .{ .stage = .vertex, .entry = vertex_entry, .output = .reflection };
+    requests[1] = .{ .stage = .fragment, .entry = fragment_entry, .output = .reflection };
+    for (formats, 0..) |format, index| {
+        requests[2 + 2 * index] = .{ .stage = .vertex, .entry = vertex_entry, .output = format };
+        requests[3 + 2 * index] = .{ .stage = .fragment, .entry = fragment_entry, .output = format };
+    }
+    const results = try buildShader(self, input, requests[0 .. 2 + 2 * formats.len]);
     var build = GraphicsBuild{
         .vertex_entry = vertex_entry,
         .fragment_entry = fragment_entry,
-        .vertex = vertex_reflection,
-        .fragment = fragment_reflection,
+        .vertex = try decodeReflection(GraphicsReflection, self, input, results[0]),
+        .fragment = try decodeReflection(GraphicsReflection, self, input, results[1]),
     };
-    const target = self.target orelse Target.macos_arm64;
-    switch (target.platform) {
-        .macos => {
-            build.vertex_msl = try compileStage(self, input, .vertex, vertex_entry, .msl);
-            build.fragment_msl = try compileStage(self, input, .fragment, fragment_entry, .msl);
-        },
-        .linux => {
-            build.vertex_spirv = try compileStage(self, input, .vertex, vertex_entry, .spirv);
-            build.fragment_spirv = try compileStage(self, input, .fragment, fragment_entry, .spirv);
-        },
-        .windows => {
-            build.vertex_dxil = try compileStage(self, input, .vertex, vertex_entry, .dxil);
-            build.fragment_dxil = try compileStage(self, input, .fragment, fragment_entry, .dxil);
-            build.vertex_spirv = try compileStage(self, input, .vertex, vertex_entry, .spirv);
-            build.fragment_spirv = try compileStage(self, input, .fragment, fragment_entry, .spirv);
-        },
+    for (formats, 0..) |format, index| {
+        const vertex = try encodeStage(self, input.origin, results[2 + 2 * index]);
+        const fragment = try encodeStage(self, input.origin, results[3 + 2 * index]);
+        switch (format) {
+            .msl => {
+                build.vertex_msl = vertex;
+                build.fragment_msl = fragment;
+            },
+            .spirv => {
+                build.vertex_spirv = vertex;
+                build.fragment_spirv = fragment;
+            },
+            .dxil => {
+                build.vertex_dxil = vertex;
+                build.fragment_dxil = fragment;
+            },
+            .reflection => unreachable,
+        }
     }
     return emitGraphics(self, builder, structure_index, build);
 }
@@ -118,16 +152,20 @@ fn analyzeCompute(self: anytype, builder: anytype, structure_index: usize, call:
     const input = try loadInput(self, builder, call, 0);
     const entry = try stringArgument(self, builder, call, "entry", 2, "compute_main");
     if (entry.len == 0) return self.fail(call.name_position, "HLSL compute entry point cannot be empty");
-    const reflection = try reflectCompute(self, input, entry);
-    var build = ComputeBuild{ .entry = entry, .reflection = reflection };
-    const target = self.target orelse Target.macos_arm64;
-    switch (target.platform) {
-        .macos => build.msl = try compileStage(self, input, .compute, entry, .msl),
-        .linux => build.spirv = try compileStage(self, input, .compute, entry, .spirv),
-        .windows => {
-            build.dxil = try compileStage(self, input, .compute, entry, .dxil);
-            build.spirv = try compileStage(self, input, .compute, entry, .spirv);
-        },
+    const formats = targetOutputs(self.target orelse Target.macos_arm64);
+    var requests: [1 + 2]Request = undefined;
+    requests[0] = .{ .stage = .compute, .entry = entry, .output = .reflection };
+    for (formats, 1..) |format, index| requests[index] = .{ .stage = .compute, .entry = entry, .output = format };
+    const results = try buildShader(self, input, requests[0 .. 1 + formats.len]);
+    var build = ComputeBuild{ .entry = entry, .reflection = try decodeReflection(ComputeReflection, self, input, results[0]) };
+    for (formats, 1..) |format, index| {
+        const bytes = try encodeStage(self, input.origin, results[index]);
+        switch (format) {
+            .msl => build.msl = bytes,
+            .spirv => build.spirv = bytes,
+            .dxil => build.dxil = bytes,
+            .reflection => unreachable,
+        }
     }
     return emitCompute(self, builder, structure_index, build);
 }
@@ -173,7 +211,6 @@ fn loadInput(self: anytype, builder: anytype, call: Ast.Expression.Call, source_
         };
         try rememberIncludes(self, bytes, directory, 0);
         return .{
-            .bytes = bytes,
             .path = input_path,
             .include_directory = directory,
             .origin = .{ .path = source_path, .position = expression.position, .is_inline = true },
@@ -196,7 +233,6 @@ fn loadInput(self: anytype, builder: anytype, call: Ast.Expression.Call, source_
         try rememberShaderFile(self, path);
         try rememberIncludes(self, bytes, std.fs.path.dirname(path) orelse ".", 0);
         return .{
-            .bytes = bytes,
             .path = path,
             .include_directory = std.fs.path.dirname(path) orelse ".",
             .origin = .{ .path = path, .position = expression.position, .is_inline = false },
@@ -242,42 +278,84 @@ fn compileTimeString(self: anytype, builder: anytype, expression: *Ast.Expressio
     return self.fail(expression.position, message);
 }
 
-fn reflectGraphics(self: anytype, input: Input, stage: Stage, entry: []const u8) !GraphicsReflection {
-    const bytes = try runShadercross(self, input, stage, entry, "JSON", "reflection.json");
-    return std.json.parseFromSliceLeaky(GraphicsReflection, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch {
-        return self.fail(input.origin.position, "Shadercross returned invalid graphics reflection data");
+fn targetOutputs(target: Target) []const Output {
+    return switch (target.platform) {
+        .macos => &.{.msl},
+        .linux => &.{.spirv},
+        .windows => &.{ .dxil, .spirv },
     };
 }
 
-fn reflectCompute(self: anytype, input: Input, entry: []const u8) !ComputeReflection {
-    const bytes = try runShadercross(self, input, .compute, entry, "JSON", "reflection.json");
-    return std.json.parseFromSliceLeaky(ComputeReflection, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch {
-        return self.fail(input.origin.position, "Shadercross returned invalid compute reflection data");
+fn decodeReflection(comptime T: type, self: anytype, input: Input, result: JobResult) !T {
+    const bytes = try result.read(self, input.origin);
+    return std.json.parseFromSliceLeaky(T, self.allocator, bytes, .{ .ignore_unknown_fields = true }) catch {
+        return self.fail(input.origin.position, if (T == ComputeReflection)
+            "Shadercross returned invalid compute reflection data"
+        else
+            "Shadercross returned invalid graphics reflection data");
     };
 }
 
-fn compileStage(self: anytype, input: Input, stage: Stage, entry: []const u8, format: Format) ![]const u8 {
-    const destination = switch (format) {
-        .msl => "MSL",
-        .spirv => "SPIRV",
-        .dxil => "DXIL",
-    };
-    const filename = switch (format) {
-        .msl => "shader.msl",
-        .spirv => "shader.spv",
-        .dxil => "shader.dxil",
-    };
-    return hex(self.allocator, try runShadercross(self, input, stage, entry, destination, filename));
+fn encodeStage(self: anytype, origin: Origin, result: JobResult) ![]const u8 {
+    return hex(self.allocator, try result.read(self, origin));
 }
 
-fn runShadercross(
-    self: anytype,
+const JobResult = union(enum) {
+    ready: []const u8,
+    failed: []const u8,
+    spawn_error: anyerror,
+    read_error: anyerror,
+
+    fn read(self: JobResult, analyzer: anytype, origin: Origin) ![]const u8 {
+        return switch (self) {
+            .ready => |bytes| bytes,
+            .failed => |stderr| failShadercross(analyzer, origin, stderr),
+            .spawn_error => |err| analyzer.fail(origin.position, try std.fmt.allocPrint(analyzer.allocator, "cannot start Shadercross: {t}", .{err})),
+            .read_error => |err| analyzer.fail(origin.position, try std.fmt.allocPrint(analyzer.allocator, "cannot read Shadercross output: {t}", .{err})),
+        };
+    }
+};
+
+const Job = struct {
+    request: Request,
+    path: []const u8,
+};
+
+const JobWorker = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tool: []const u8,
     input: Input,
-    stage: Stage,
-    entry: []const u8,
-    destination: []const u8,
-    filename: []const u8,
-) ![]const u8 {
+    jobs: []const Job,
+    results: []JobResult,
+    index: usize,
+    stride: usize,
+
+    fn run(self: *JobWorker) void {
+        var index = self.index;
+        while (index < self.jobs.len) : (index += self.stride) {
+            self.results[index] = self.runJob(self.jobs[index]);
+        }
+    }
+
+    fn runJob(self: JobWorker, job: Job) JobResult {
+        const result = std.process.run(self.allocator, self.io, .{ .argv = &.{
+            self.tool, self.input.path,             "-s", "HLSL",            "-d", job.request.output.destination(),
+            "-t",      @tagName(job.request.stage), "-e", job.request.entry, "-I", self.input.include_directory,
+            "-o",      job.path,
+        } }) catch |err| return .{ .spawn_error = err };
+        switch (result.term) {
+            .exited => |code| if (code != 0) return .{ .failed = result.stderr },
+            else => return .{ .failed = result.stderr },
+        }
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, job.path, self.allocator, .limited(64 * 1024 * 1024)) catch |err| return .{ .read_error = err };
+        return .{ .ready = bytes };
+    }
+};
+
+fn buildShader(self: anytype, input: Input, requests: []const Request) ![max_jobs]JobResult {
+    var span = if (self.trace) |trace| trace.span(.shader_compilation) else @import("CompilationTrace.zig").Span{};
+    defer span.finish();
     const io = self.io orelse return self.fail(input.origin.position, "HLSL compilation is unavailable in this compiler context");
     const tool = self.shadercross_path orelse return self.fail(
         input.origin.position,
@@ -287,45 +365,36 @@ fn runShadercross(
         input.origin.position,
         "Shadercross is not installed; run 'silex setup' before compiling HLSL",
     );
-    const output = try temporaryPath(self, input.bytes, try std.fmt.allocPrint(
-        self.allocator,
-        "{s}-{s}-{s}",
-        .{ @tagName(stage), entry, filename },
-    ));
-    if (std.fs.path.dirname(output)) |directory| {
-        std.Io.Dir.cwd().createDirPath(io, directory) catch |err| {
-            const message = try std.fmt.allocPrint(self.allocator, "cannot prepare Shadercross output: {t}", .{err});
-            return self.fail(input.origin.position, message);
-        };
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const directory = try std.fmt.allocPrint(self.allocator, ".silex/cache/shaders/work-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
+    std.Io.Dir.cwd().createDirPath(io, directory) catch |err| {
+        return self.fail(input.origin.position, try std.fmt.allocPrint(self.allocator, "cannot prepare Shadercross output: {t}", .{err}));
+    };
+    defer std.Io.Dir.cwd().deleteTree(io, directory) catch {};
+
+    var jobs: [max_jobs]Job = undefined;
+    for (requests, 0..) |request, index| {
+        const name = try std.fmt.allocPrint(self.allocator, "{d}.{s}", .{ index, request.output.extension() });
+        jobs[index] = .{ .request = request, .path = try std.fs.path.join(self.allocator, &.{ directory, name }) };
     }
-    const result = std.process.run(self.allocator, io, .{ .argv = &.{
-        tool,
-        input.path,
-        "-s",
-        "HLSL",
-        "-d",
-        destination,
-        "-t",
-        @tagName(stage),
-        "-e",
-        entry,
-        "-I",
-        input.include_directory,
-        "-o",
-        output,
-    } }) catch |err| {
-        const message = try std.fmt.allocPrint(self.allocator, "cannot start Shadercross: {t}", .{err});
-        return self.fail(input.origin.position, message);
+    var results: [max_jobs]JobResult = @splat(.{ .ready = &.{} });
+    const count = @min(@max(1, self.shader_worker_count), @min(requests.len, Workers.max_count));
+    var workers: [Workers.max_count]JobWorker = undefined;
+    for (workers[0..count], 0..) |*worker, index| worker.* = .{
+        .allocator = self.allocator,
+        .io = io,
+        .tool = tool,
+        .input = input,
+        .jobs = jobs[0..requests.len],
+        .results = results[0..requests.len],
+        .index = index,
+        .stride = count,
     };
-    const succeeded = switch (result.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!succeeded) return failShadercross(self, input.origin, result.stderr);
-    return std.Io.Dir.cwd().readFileAlloc(io, output, self.allocator, .limited(64 * 1024 * 1024)) catch |err| {
-        const message = try std.fmt.allocPrint(self.allocator, "cannot read Shadercross output: {t}", .{err});
-        return self.fail(input.origin.position, message);
-    };
+    Workers.run(JobWorker, workers[0..count], JobWorker.run);
+    // Workers never touch semantic state. The caller consumes the results in
+    // request order, including reflection parsing and diagnostic selection.
+    return results;
 }
 
 fn failShadercross(self: anytype, origin: Origin, stderr: []const u8) Source.Error {

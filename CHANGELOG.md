@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- HLSL compilation runs shader reflection and code generation concurrently within the configured worker limit. Temporary Shadercross outputs are removed after reading.
 - After a small edit, native Debug builds reuse machine functions before lowering when their IR and dependencies match. The cache keeps one snapshot per entry and target within its existing budget.
 - An edit confined to an ordinary function body can reuse previously analyzed package code when the relevant declarations and specializations stay the same.
 - The native backend rejects SIMD pairs that mix a floating-point transfer with an arithmetic operation. These pairs could stop Debug compilation with `InvalidMachineProgram`.

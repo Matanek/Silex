@@ -31,6 +31,12 @@ Named package functions can also reuse lowered IR when their analysis has no
 state to replay, such as asset dependencies, tuple inference, or discovery
 of callback captures and bound methods.
 
+For HLSL, the frontend runs the independent Shadercross requests for the
+active program in parallel, under the compilation worker limit. Shader
+reflection and diagnostics are consumed in request order. Shadercross output
+files are isolated per build and removed after reading. Shader sources and
+includes continue to participate in cache invalidation.
+
 Native Debug builds keep one snapshot of prepared machine functions per
 entry and target. The lookup runs before instruction lowering. It checks the
 prepared portable IR, including source positions, and each function's string

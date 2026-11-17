@@ -116,6 +116,7 @@ pub const Compiler = struct {
     include_tests: bool = false,
     target: TargetModule.Target,
     shadercross_path: ?[]const u8 = null,
+    shader_worker_count: u16 = 1,
     trace: ?*CompilationTrace.Reporter = null,
     parsed_modules: usize = 0,
     indexed_declarations: usize = 0,
@@ -267,6 +268,7 @@ pub const Compiler = struct {
         analyzer.source_files = self.files;
         analyzer.module_scope_roots = self.module_scope_roots;
         analyzer.shadercross_path = self.shadercross_path;
+        analyzer.shader_worker_count = self.shader_worker_count;
         if (self.cache_packages) {
             analyzer.package_cache_digest = PackageCacheKey.compute(self, ast);
             const project_sources = try self.allocator.alloc(?PackageCacheKey.Digest, self.units.len);
