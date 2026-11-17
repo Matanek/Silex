@@ -44,7 +44,7 @@ const Job = struct {
     path: []const u8,
 };
 
-const JobWorker = struct {
+const StageWorker = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     tool: []const u8,
@@ -52,27 +52,80 @@ const JobWorker = struct {
     include_directory: []const u8,
     jobs: []const Job,
     results: []JobResult,
-    index: usize,
-    stride: usize,
+    stage: Stage,
+    entry: []const u8,
+    spirv_path: []const u8,
+    worker_count: usize = 1,
 
-    fn run(self: *JobWorker) void {
-        var index = self.index;
-        while (index < self.jobs.len) : (index += self.stride) {
-            self.results[index] = self.runJob(self.jobs[index]);
+    fn run(self: *StageWorker) void {
+        // Reflection and target code use the same compilation of this entry.
+        // Keep only the outputs requested by the frontend in its result slots.
+        if (self.invoke(.hlsl, self.path, .spirv, self.spirv_path) != null) {
+            // Replay the original commands on failure so source diagnostics
+            // and their priority remain the same for every requested output.
+            for (self.jobs, self.results) |job, *result| {
+                if (job.request.stage == self.stage) result.* = self.runDirect(job);
+            }
+            return;
+        }
+        var conversions: [max_jobs]Conversion = undefined;
+        var count: usize = 0;
+        for (self.jobs, self.results) |job, *result| {
+            if (job.request.stage != self.stage) continue;
+            if (job.request.output == .spirv) {
+                result.* = self.readOutput(self.spirv_path);
+            } else {
+                conversions[count] = .{ .stage = self, .job = job, .result = result };
+                count += 1;
+            }
+        }
+        if (count > 1 and count <= self.worker_count) {
+            Workers.run(Conversion, conversions[0..count], Conversion.run);
+        } else {
+            for (conversions[0..count]) |*conversion| conversion.run();
         }
     }
 
-    fn runJob(self: JobWorker, job: Job) JobResult {
-        const result = std.process.run(self.allocator, self.io, .{ .argv = &.{
-            self.tool, self.path,                   "-s", "HLSL",            "-d", job.request.output.destination(),
-            "-t",      @tagName(job.request.stage), "-e", job.request.entry, "-I", self.include_directory,
-            "-o",      job.path,
-        } }) catch |err| return .{ .spawn_error = err };
+    const Conversion = struct {
+        stage: *const StageWorker,
+        job: Job,
+        result: *JobResult,
+
+        fn run(self: *Conversion) void {
+            const stage = self.stage;
+            const job = self.job;
+            self.result.* = if (stage.invoke(.spirv, stage.spirv_path, job.request.output, job.path) == null)
+                stage.readOutput(job.path)
+            else
+                stage.runDirect(job);
+        }
+    };
+
+    const Language = enum { hlsl, spirv };
+
+    fn invoke(self: StageWorker, language: Language, input: []const u8, output: Output, path: []const u8) ?JobResult {
+        const args = [_][]const u8{
+            self.tool, input,                "-s", if (language == .hlsl) "HLSL" else "SPIRV",
+            "-d",      output.destination(), "-t", @tagName(self.stage),
+            "-e",      self.entry,           "-o", path,
+        };
+        const hlsl_args = args ++ [_][]const u8{ "-I", self.include_directory };
+        const result = std.process.run(self.allocator, self.io, .{
+            .argv = if (language == .hlsl) &hlsl_args else &args,
+        }) catch |err| return .{ .spawn_error = err };
         switch (result.term) {
             .exited => |code| if (code != 0) return .{ .failed = result.stderr },
             else => return .{ .failed = result.stderr },
         }
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, job.path, self.allocator, .limited(64 * 1024 * 1024)) catch |err| return .{ .read_error = err };
+        return null;
+    }
+
+    fn runDirect(self: StageWorker, job: Job) JobResult {
+        return self.invoke(.hlsl, self.path, job.request.output, job.path) orelse self.readOutput(job.path);
+    }
+
+    fn readOutput(self: StageWorker, path: []const u8) JobResult {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(64 * 1024 * 1024)) catch |err| return .{ .read_error = err };
         return .{ .ready = bytes };
     }
 };
@@ -115,19 +168,34 @@ pub const Batch = struct {
             const name = try std.fmt.allocPrint(self.allocator, "{d}.{s}", .{ index, request.output.extension() });
             jobs[index] = .{ .request = request, .path = try std.fs.path.join(self.allocator, &.{ directory, name }) };
         }
-        const count = @min(@max(1, self.worker_count), @min(self.count, Workers.max_count));
-        var workers: [Workers.max_count]JobWorker = undefined;
-        for (workers[0..count], 0..) |*worker, index| worker.* = .{
-            .allocator = self.allocator,
-            .io = self.io,
-            .tool = self.tool,
-            .path = self.path,
-            .include_directory = self.include_directory,
-            .jobs = jobs[0..self.count],
-            .results = self.results[0..self.count],
-            .index = index,
-            .stride = count,
-        };
-        Workers.run(JobWorker, workers[0..count], JobWorker.run);
+        var stages = std.EnumSet(Stage).initEmpty();
+        var workers: [std.enums.values(Stage).len]StageWorker = undefined;
+        var stage_count: usize = 0;
+        for (jobs[0..self.count]) |job| {
+            const stage = job.request.stage;
+            if (stages.contains(stage)) continue;
+            stages.insert(stage);
+            const spirv_path = try std.fmt.allocPrint(self.allocator, "{s}/{t}.spv", .{ directory, stage });
+            workers[stage_count] = .{
+                .allocator = self.allocator,
+                .io = self.io,
+                .tool = self.tool,
+                .path = self.path,
+                .include_directory = self.include_directory,
+                .jobs = jobs[0..self.count],
+                .results = self.results[0..self.count],
+                .stage = stage,
+                .entry = job.request.entry,
+                .spirv_path = spirv_path,
+            };
+            stage_count += 1;
+        }
+        const limit = @min(self.worker_count, Workers.max_count);
+        if (limit >= stage_count) {
+            for (workers[0..stage_count]) |*worker| worker.worker_count = limit / stage_count;
+            Workers.run(StageWorker, workers[0..stage_count], StageWorker.run);
+        } else {
+            for (workers[0..stage_count]) |*worker| worker.run();
+        }
     }
 };
