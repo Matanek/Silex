@@ -263,7 +263,7 @@ fn publishPackage(init: std.process.Init, allocator: std.mem.Allocator, args: []
     };
     var publication = PackagePublication.Manager.init(allocator, init.io, try globalPackagesRoot(allocator, init.environ_map));
     publication.shadercross_path = try shaderCompilerPath(allocator, init.environ_map);
-    const prepared = publication.prepare(options.package) catch |err| switch (err) {
+    const prepared = publication.prepare(options.package, init.gpa) catch |err| switch (err) {
         error.InvalidPackagePublication => {
             std.debug.print("silex: cannot prepare package publication: {s}\n", .{publication.diagnostic orelse "invalid package publication"});
             return 1;

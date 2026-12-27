@@ -6,6 +6,10 @@ française, puis sa traduction anglaise dans `CHANGELOG.md`. Les changements en
 cours sont consignés sous `## [Unreleased]`, puis regroupés lors de la release.
 Cet historique éditorial commence à la version 0.44.1.
 
+## [Unreleased]
+
+- `silex publish` libère la mémoire de compilation après chaque fichier source. La préparation des gros packages conserve uniquement les chemins des ressources nécessaires à la publication.
+
 ## [0.49.0] - 2026-12-27
 
 ### Pourquoi mettre à jour ?

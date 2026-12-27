@@ -6,6 +6,10 @@ required changes. Each release candidate adds its French entry first in
 is recorded under `## [Unreleased]` and consolidated when preparing a release.
 This editorial history starts with version 0.44.1.
 
+## [Unreleased]
+
+- `silex publish` releases compilation memory after each source file. When preparing large packages, it retains only the resource paths needed for publication.
+
 ## [0.49.0] - 2026-12-27
 
 ### Why upgrade?

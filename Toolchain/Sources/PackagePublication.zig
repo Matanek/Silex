@@ -41,7 +41,7 @@ pub const Manager = struct {
     /// Prepare exactly one immutable source publication. Network transfer and
     /// credentials are deliberately outside this operation, so `--dry-run`
     /// exercises the same manifest, compiler, snapshot and descriptor path.
-    pub fn prepare(self: *Manager, package_root: []const u8) !Prepared {
+    pub fn prepare(self: *Manager, package_root: []const u8, scratch: std.mem.Allocator) !Prepared {
         self.diagnostic = null;
         const host = TargetModule.Target.host() orelse TargetModule.Target.macos_arm64;
         var resolver = Packages.Resolver.initForTarget(self.allocator, self.io, self.global_packages_root, host);
@@ -52,19 +52,30 @@ pub const Manager = struct {
         const sources = Inventory.collectSources(self.allocator, self.io, package_root, manifest.sources, manifest.name) catch |err| {
             return self.fail(try std.fmt.allocPrint(self.allocator, "package source inventory failed: {s}", .{@errorName(err)}));
         };
-        var uses: std.ArrayList(@import("EmbeddedFiles.zig").Use) = .empty;
+        const Use = @import("EmbeddedFiles.zig").Use;
+        var uses: std.ArrayList(Use) = .empty;
         for (sources) |relative| {
-            const source_path = try std.fs.path.join(self.allocator, &.{ package_root, relative });
-            var compiler = Project.Compiler.initWithPackages(self.allocator, self.io, self.global_packages_root);
-            compiler.shader_file_uses = &uses;
+            // The CLI's publication arena outlives every source. Keep only the resource
+            // paths and any diagnostic there, never the entire compiled dependency graph.
+            var arena = std.heap.ArenaAllocator.init(scratch);
+            defer arena.deinit();
+            const local = arena.allocator();
+            var source_uses: std.ArrayList(Use) = .empty;
+            const source_path = try std.fs.path.join(local, &.{ package_root, relative });
+            var compiler = Project.Compiler.initWithPackages(local, self.io, self.global_packages_root);
+            compiler.shader_file_uses = &source_uses;
             compiler.shadercross_path = self.shadercross_path;
             compiler.target = targetForSource(relative, host) catch return self.fail("package source uses an unsupported Platform or Target variant");
             const compilation = compiler.compileTests(source_path) catch |err| switch (err) {
-                error.InvalidSource, error.InvalidPackageGraph => return self.fail(compiler.diagnosticMessage() orelse "package source does not compile"),
+                error.InvalidSource, error.InvalidPackageGraph => return self.fail(try self.allocator.dupe(u8, compiler.diagnosticMessage() orelse "package source does not compile")),
                 error.ReadFailed => return self.fail("cannot read a package source during publication"),
                 else => |other| return other,
             };
-            try uses.appendSlice(self.allocator, compilation.embedded_file_uses);
+            try source_uses.appendSlice(local, compilation.embedded_file_uses);
+            for (source_uses.items) |use| try uses.append(self.allocator, .{
+                .owner = try self.allocator.dupe(u8, use.owner),
+                .path = try self.allocator.dupe(u8, use.path),
+            });
         }
         const resources = Resources.select(self.allocator, package_root, uses.items) catch |err| switch (err) {
             error.ResourceOutsidePackage => return self.fail("a package source embeds a file outside the package"),
@@ -341,7 +352,7 @@ test "prepare a modified local package without Git or cache files" {
     try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "LocalDemo/Notes.tmp", .data = "not selected" });
     const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &temporary.sub_path, "LocalDemo" });
     var manager = Manager.init(allocator, std.testing.io, null);
-    const prepared = try manager.prepare(root);
+    const prepared = try manager.prepare(root, std.testing.allocator);
     try std.testing.expectEqualStrings("LocalDemo", prepared.name);
     try std.testing.expectEqual(@as(usize, 4), prepared.files.len);
     try std.testing.expect(std.mem.indexOf(u8, prepared.descriptor.json, ".silex") == null);
@@ -362,7 +373,7 @@ test "prepare a modified local package without Git or cache files" {
 
     try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "LocalDemo/Boundary/macos-arm64/libDemo.a", .data = "tampered artifact\n" });
     manager = Manager.init(allocator, std.testing.io, null);
-    try std.testing.expectError(error.InvalidPackagePublication, manager.prepare(root));
+    try std.testing.expectError(error.InvalidPackagePublication, manager.prepare(root, std.testing.allocator));
     try std.testing.expectEqualStrings("a declared artifact does not match its sha256", manager.diagnostic.?);
 }
 
@@ -386,7 +397,7 @@ test "publish native boundary archives for every declared target" {
     try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "Portable/Boundary/linux-x64/libNative.a", .data = "Linux bytes" });
     const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &temporary.sub_path, "Portable" });
     var manager = Manager.init(allocator, std.testing.io, null);
-    const prepared = try manager.prepare(root);
+    const prepared = try manager.prepare(root, std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 4), prepared.files.len);
     try std.testing.expect(containsFile(prepared.files, "Boundary/macos-x64/libNative.a"));
     try std.testing.expect(containsFile(prepared.files, "Boundary/linux-x64/libNative.a"));
@@ -440,12 +451,12 @@ test "publication forwards the configured host Shadercross path" {
     try std.testing.expectEqualStrings("Shaders/Compute.hlsl", selected[0]);
 
     var manager = Manager.init(allocator, std.testing.io, null);
-    try std.testing.expectError(error.InvalidPackagePublication, manager.prepare(root));
+    try std.testing.expectError(error.InvalidPackagePublication, manager.prepare(root, std.testing.allocator));
     try std.testing.expectEqualStrings("Shadercross is not configured; run 'silex setup' before compiling HLSL", manager.diagnostic.?);
 
     // A missing configured executable distinguishes forwarding from leaving
     // the compiler unconfigured, without depending on an installed provider.
     manager.shadercross_path = try std.fs.path.join(allocator, &.{ root, "missing-shadercross" });
-    try std.testing.expectError(error.InvalidPackagePublication, manager.prepare(root));
+    try std.testing.expectError(error.InvalidPackagePublication, manager.prepare(root, std.testing.allocator));
     try std.testing.expectEqualStrings("Shadercross is not installed; run 'silex setup' before compiling HLSL", manager.diagnostic.?);
 }
