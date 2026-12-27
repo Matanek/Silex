@@ -137,7 +137,9 @@ pub const ListedVersion = struct {
 
 pub const Client = struct {
     allocator: Allocator,
-    network_allocator: Allocator,
+    http: *std.http.Client,
+    cache_root: []const u8,
+    listings: std.StringHashMapUnmanaged([]const ListedVersion) = .empty,
     io: Io,
     origin: []const u8,
     diagnostic: ?[]const u8 = null,
@@ -152,25 +154,26 @@ pub const Client = struct {
         request: PackageRegistry.Request,
         toolchain: Packages.Version,
         target: TargetModule.Target,
-        cache_root: []const u8,
         store: *PackageStore.Manager,
         options: PackageRegistry.InstallOptions,
     ) !PackageStore.InstallResult {
         self.diagnostic = null;
+        defer self.listings.clearAndFree(self.allocator);
         const root = try self.select(request.name, request.version, null, toolchain);
         var stack: std.ArrayList([]const u8) = .empty;
         var installed: std.StringHashMapUnmanaged(PackageStore.InstallResult) = .empty;
         defer installed.deinit(self.allocator);
-        const result = try self.installRelease(root, toolchain, target, cache_root, store, &stack, &installed);
+        const result = try self.installRelease(root, toolchain, target, store, &stack, &installed);
         if (options.suite) {
+            try self.prefetchSuite(root.package.extensions);
             for (root.package.extensions) |extension| {
                 if (!extension.suite) continue;
                 const member = try self.selectSuiteMember(extension.name, root.package, toolchain);
-                _ = try self.installRelease(member, toolchain, target, cache_root, store, &stack, &installed);
+                _ = try self.installRelease(member, toolchain, target, store, &stack, &installed);
             }
         }
         if (options.development) try self.installDependencies(root.package.dev_dependencies,
-            toolchain, target, cache_root, store, &stack, &installed);
+            toolchain, target, store, &stack, &installed);
         return result;
     }
 
@@ -179,13 +182,13 @@ pub const Client = struct {
         dependencies: []const Packages.ManifestDependency,
         toolchain: Packages.Version,
         target: TargetModule.Target,
-        cache_root: []const u8,
         store: *PackageStore.Manager,
     ) !void {
+        defer self.listings.clearAndFree(self.allocator);
         var stack: std.ArrayList([]const u8) = .empty;
         var installed: std.StringHashMapUnmanaged(PackageStore.InstallResult) = .empty;
         defer installed.deinit(self.allocator);
-        try self.installDependencies(dependencies, toolchain, target, cache_root, store, &stack, &installed);
+        try self.installDependencies(dependencies, toolchain, target, store, &stack, &installed);
     }
 
     fn installDependencies(
@@ -193,7 +196,6 @@ pub const Client = struct {
         dependencies: []const Packages.ManifestDependency,
         toolchain: Packages.Version,
         target: TargetModule.Target,
-        cache_root: []const u8,
         store: *PackageStore.Manager,
         stack: *std.ArrayList([]const u8),
         installed: *std.StringHashMapUnmanaged(PackageStore.InstallResult),
@@ -205,12 +207,11 @@ pub const Client = struct {
                 continue;
             }
             const selected = try self.select(dependency.name, null, dependency.constraint, toolchain);
-            _ = try self.installRelease(selected, toolchain, target, cache_root, store, stack, installed);
+            _ = try self.installRelease(selected, toolchain, target, store, stack, installed);
         }
     }
 
     fn selectSuiteMember(self: *Client, name: []const u8, parent: Packages.ManifestInfo, toolchain: Packages.Version) !Publication {
-        self.report(.{ .resolve = name });
         const listing = try self.versions(name);
         var chosen: ?Publication = null;
         for (listing) |item| {
@@ -236,7 +237,6 @@ pub const Client = struct {
         constraint: ?Packages.Constraint,
         toolchain: Packages.Version,
     ) !Publication {
-        self.report(.{ .resolve = name });
         const listing = try self.versions(name);
         var best: ?ListedVersion = null;
         for (listing) |item| {
@@ -269,7 +269,6 @@ pub const Client = struct {
         publication_data: Publication,
         toolchain: Packages.Version,
         target: TargetModule.Target,
-        cache_root: []const u8,
         store: *PackageStore.Manager,
         stack: *std.ArrayList([]const u8),
         installed: *std.StringHashMapUnmanaged(PackageStore.InstallResult),
@@ -292,7 +291,7 @@ pub const Client = struct {
                 continue;
             }
             const selected = try self.select(dependency.name, null, dependency.constraint, toolchain);
-            _ = try self.installRelease(selected, toolchain, target, cache_root, store, stack, installed);
+            _ = try self.installRelease(selected, toolchain, target, store, stack, installed);
         }
         const dependencies = try self.allocator.alloc(Packages.LockedDependency, package.dependencies.len);
         for (package.dependencies, dependencies) |dependency, *selected| {
@@ -300,13 +299,60 @@ pub const Client = struct {
             selected.* = .{ .name = dependency.name, .version = try std.fmt.allocPrint(self.allocator,
                 "{d}.{d}.{d}", .{ resolved.package.version.major, resolved.package.version.minor, resolved.package.version.patch }) };
         }
-        const result = try self.installPublication(publication_data, target, cache_root, store, dependencies);
+        const result = try self.installPublication(publication_data, target, store, dependencies);
         try installed.put(self.allocator, package.name, result);
         self.report(.{ .complete = .{ .name = package.name, .version = package.version, .installed = result.installed } });
         return result;
     }
 
-    pub fn versions(self: *Client, name: []const u8) ![]const ListedVersion {
+    // Only the coordinator writes the per-install map or emits progress. Each
+    // worker has its own diagnostic and shares the HTTP pool and CLI arena.
+    const ListingJob = struct {
+        client: Client,
+        name: []const u8,
+        result: anyerror![]const ListedVersion = undefined,
+
+        fn run(job: *ListingJob) void {
+            job.result = job.client.fetchVersions(job.name);
+        }
+    };
+
+    fn prefetchSuite(self: *Client, extensions: []const Packages.ExtensionPolicy) !void {
+        var remaining = extensions;
+        while (remaining.len != 0) {
+            var jobs: [8]ListingJob = undefined;
+            var count: usize = 0;
+            var group: Io.Group = .init;
+            defer group.cancel(self.io);
+            while (remaining.len != 0 and count < jobs.len) {
+                const extension = remaining[0];
+                remaining = remaining[1..];
+                if (!extension.suite or self.listings.contains(extension.name)) continue;
+                self.report(.{ .resolve = extension.name });
+                jobs[count] = .{ .client = self.*, .name = extension.name };
+                group.async(self.io, ListingJob.run, .{&jobs[count]});
+                count += 1;
+            }
+            try group.await(self.io);
+            for (jobs[0..count]) |job| {
+                const listing = job.result catch |err| {
+                    self.diagnostic = job.client.diagnostic;
+                    return err;
+                };
+                try self.listings.put(self.allocator, job.name, listing);
+            }
+        }
+    }
+
+    fn versions(self: *Client, name: []const u8) ![]const ListedVersion {
+        if (self.listings.get(name)) |listing| return listing;
+        self.report(.{ .resolve = name });
+        const listing = try self.fetchVersions(name);
+        try self.listings.put(self.allocator, name, listing);
+        return listing;
+    }
+
+    fn fetchVersions(self: *Client, name: []const u8) ![]const ListedVersion {
         if (!Modules.validName(name)) return self.fail("invalid package name");
         const path = try std.fmt.allocPrint(self.allocator, "/v2/packages/{s}", .{name});
         return parseListing(self.allocator, try self.get(path, 1024 * 1024, false), name) catch
@@ -315,14 +361,36 @@ pub const Client = struct {
 
     pub fn publication(self: *Client, name: []const u8, listed: ListedVersion, toolchain: Packages.Version) !Publication {
         if (!Modules.validName(name)) return self.fail("invalid package name");
+        // Mutable listings always come from the registry. A descriptor can be
+        // reused only after validating it against the current listing digest.
+        if (!hexSha(listed.digest)) return self.fail("invalid publication digest");
+        const cache = try std.fs.path.join(self.allocator, &.{ self.cache_root, "descriptors-v2", listed.digest });
+        if (Io.Dir.cwd().readFileAlloc(self.io, cache, self.allocator, .limited(1024 * 1024))) |cached| {
+            if (parsePublication(self.allocator, self.io, cached, name, listed.version, listed.digest, toolchain)) |valid| {
+                return valid;
+            } else |err| switch (err) {
+                error.IncompatibleToolchain, error.OutOfMemory => return err,
+                else => {}, // Refresh an unreadable or damaged cache entry.
+            }
+        } else |_| {}
         const path = try std.fmt.allocPrint(self.allocator, "/v2/packages/{s}/versions/{d}.{d}.{d}",
             .{ name, listed.version.major, listed.version.minor, listed.version.patch });
-        return parsePublication(self.allocator, self.io, try self.get(path, 1024 * 1024, false),
+        const bytes = try self.get(path, 1024 * 1024, false);
+        const valid = parsePublication(self.allocator, self.io, bytes,
             name, listed.version, listed.digest, toolchain) catch |err| switch (err) {
-            error.IncompatibleToolchain => error.IncompatibleToolchain,
-            error.OutOfMemory => error.OutOfMemory,
-            else => self.fail("registry returned a publication inconsistent with its digest or manifest"),
+            error.IncompatibleToolchain => return error.IncompatibleToolchain,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("registry returned a publication inconsistent with its digest or manifest"),
         };
+        self.cacheDescriptor(cache, bytes);
+        return valid;
+    }
+
+    fn cacheDescriptor(self: *Client, path: []const u8, bytes: []const u8) void {
+        var atomic = Io.Dir.cwd().createFileAtomic(self.io, path, .{ .make_path = true, .replace = true }) catch return;
+        defer atomic.deinit(self.io);
+        atomic.file.writeStreamingAll(self.io, bytes) catch return;
+        atomic.replace(self.io) catch return;
     }
 
     pub fn source(self: *Client, name: []const u8, version: Packages.Version, blob: Blob) ![]const u8 {
@@ -337,7 +405,6 @@ pub const Client = struct {
         self: *Client,
         publication_data: Publication,
         target: TargetModule.Target,
-        cache_root: []const u8,
         store: *PackageStore.Manager,
         dependencies: []const Packages.LockedDependency,
     ) !PackageStore.InstallResult {
@@ -379,7 +446,7 @@ pub const Client = struct {
             error.OutOfMemory => return err,
             else => return self.fail("registry source archive does not match its file inventory"),
         };
-        const parent = try std.fs.path.join(self.allocator, &.{ cache_root, "sources-v2" });
+        const parent = try std.fs.path.join(self.allocator, &.{ self.cache_root, "sources-v2" });
         try Io.Dir.cwd().createDirPath(self.io, parent);
         const folder = try std.fmt.allocPrint(self.allocator, ".{s}@{d}.{d}.{d}.extracting",
             .{ package.name, package.version.major, package.version.minor, package.version.patch });
@@ -429,9 +496,7 @@ pub const Client = struct {
     fn fetchBlob(self: *Client, url: []const u8, path: []const u8, blob: Blob) !void {
         const file = try Io.Dir.cwd().createFile(self.io, path, .{ .exclusive = true });
         defer file.close(self.io);
-        var client: std.http.Client = .{ .allocator = self.network_allocator, .io = self.io };
-        defer client.deinit();
-        var request = try client.request(.GET, try std.Uri.parse(url), .{
+        var request = try self.http.request(.GET, try std.Uri.parse(url), .{
             .redirect_behavior = .unhandled,
             .headers = .{ .user_agent = .{ .override = "Silex package installer" } },
         });
@@ -482,9 +547,7 @@ pub const Client = struct {
     }
 
     fn fetch(self: *Client, url: []const u8, output: []u8, track: bool) !usize {
-        var client: std.http.Client = .{ .allocator = self.network_allocator, .io = self.io };
-        defer client.deinit();
-        var request = try client.request(.GET, try std.Uri.parse(url), .{
+        var request = try self.http.request(.GET, try std.Uri.parse(url), .{
             .redirect_behavior = .unhandled,
             .headers = .{ .user_agent = .{ .override = "Silex package installer" } },
         });

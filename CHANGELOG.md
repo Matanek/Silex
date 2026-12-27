@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- `silex install` fetches suite members’ version lists in parallel and reuses local metadata when its digest matches the registry.
 - `silex install` verifies local copies of versions selected from the public registry and reuses intact sources and artifacts without downloading them again.
 - `silex install` reports progress from the first request, shows individual download progress in the terminal and summarizes package counts and elapsed time. Redirected output retains the steps without animation.
 - Cascaded system registrations resolve named callbacks in their declaring module when another module exposes the same function name.

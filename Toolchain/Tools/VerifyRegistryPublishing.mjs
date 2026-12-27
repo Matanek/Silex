@@ -253,11 +253,24 @@ try {
   assert.deepEqual(receipt.dependencies, []); assert.equal(receipt.artifacts[0].sha256, artifactDigest);
   const beforeReuse = payloadReads;
   assert.equal(beforeReuse, 2);
+  const beforeMetadata = publicReads;
   const repeated = await success(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+  assert.equal(publicReads - beforeMetadata, 1, 'warm install should only request the current version list');
   assert.match(repeated, /0 installed, 1 already installed/);
   assert.equal(payloadReads, beforeReuse, 'reinstall fetched a source archive or artifact');
   assert.match(repeated, /\[verify\] RegistryProbe@1\.0\.0/);
   assert.doesNotMatch(repeated, /\[(download|extract|install)\]/);
+  const cached = resolve(reader, 'data/cache/registry/descriptors-v2', receipt.publication_sha256);
+  const originalDescriptor = await readFile(cached);
+  const modified = JSON.parse(originalDescriptor);
+  modified.descriptor.manifest += ' ';
+  await writeFile(cached, JSON.stringify(modified));
+  const beforeRepair = publicReads;
+  await success(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+  assert.equal(publicReads - beforeRepair, 2, 'invalid cache should fetch the list and descriptor');
+  assert.equal(payloadReads, beforeReuse);
+  assert.deepEqual(await readFile(cached), originalDescriptor);
+  pass('warm install reuses only a verified descriptor and repairs cache damage');
   for (const relative of ['Package.json', 'Module/Value.sx', 'Module/Message é.txt',
     `Boundary/${target}/fixture.a`, '.silex/source.json']) {
     const file = resolve(installed, relative);
@@ -298,6 +311,13 @@ try {
   }
   assert.match(execution, /(?:^|\n)42:portable registry resource\r?\n/);
   pass('host-native consumer executes installed code and embedded resource after origin is unavailable');
+  const latest = publications.get('1.1.0');
+  latest.published = false;
+  const unpinned = ['install', 'RegistryProbe', '--target', target];
+  assert.match(await success(reader, unpinned), /already installed RegistryProbe@1\.0\.0/);
+  latest.published = true;
+  assert.match(await success(reader, unpinned), /installed RegistryProbe@1\.1\.0/);
+  pass('unpinned installs discover newly available versions between commands');
   for (const kind of ['source', 'artifact']) {
     corrupt = kind; const victim = await localRoot(`corrupt-${kind}`);
     const result = await run(victim, ['install', 'RegistryProbe@1.1.0', '--target', target]);

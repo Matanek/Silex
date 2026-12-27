@@ -453,6 +453,8 @@ fn installPackageOperand(
     suite: bool,
     progress: *CliProgress.Install,
 ) !?InstalledOperand {
+    var http: std.http.Client = .{ .allocator = init.gpa, .io = init.io };
+    defer http.deinit();
     const status = Io.Dir.cwd().statFile(init.io, operand, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => null,
         else => return err,
@@ -482,7 +484,8 @@ fn installPackageOperand(
             if (try publicRegistryOrigin(init)) |origin| {
                 var public_registry: PackageRegistryV2.Client = .{
                     .allocator = allocator,
-                    .network_allocator = init.gpa,
+                    .http = &http,
+                    .cache_root = try packageRegistryCacheRoot(allocator, packages_root),
                     .io = init.io,
                     .origin = origin,
                     .progress = packageProgressReporter(progress),
@@ -491,7 +494,6 @@ fn installPackageOperand(
                     result.package.dev_dependencies,
                     Packages.Version.parse(build_options.version) catch unreachable,
                     target,
-                    try packageRegistryCacheRoot(allocator, packages_root),
                     store,
                 ) catch |err| switch (err) {
                     error.InvalidRegistry => {
@@ -544,7 +546,8 @@ fn installPackageOperand(
     if (v2_origin) |origin| {
         var public_registry: PackageRegistryV2.Client = .{
             .allocator = allocator,
-            .network_allocator = init.gpa,
+            .http = &http,
+            .cache_root = cache_root,
             .io = init.io,
             .origin = origin,
             .progress = packageProgressReporter(progress),
@@ -553,7 +556,6 @@ fn installPackageOperand(
             request,
             Packages.Version.parse(build_options.version) catch unreachable,
             target,
-            cache_root,
             store,
             .{ .development = development, .suite = suite },
         ) catch |err| switch (err) {
