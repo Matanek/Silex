@@ -56,6 +56,7 @@ pub const Manager = struct {
         for (sources) |relative| {
             const source_path = try std.fs.path.join(self.allocator, &.{ package_root, relative });
             var compiler = Project.Compiler.initWithPackages(self.allocator, self.io, self.global_packages_root);
+            compiler.shader_file_uses = &uses;
             compiler.shadercross_path = self.shadercross_path;
             compiler.target = targetForSource(relative, host) catch return self.fail("package source uses an unsupported Platform or Target variant");
             const compilation = compiler.compileTests(source_path) catch |err| switch (err) {
@@ -419,14 +420,25 @@ test "publication forwards the configured host Shadercross path" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
     try temporary.dir.createDirPath(std.testing.io, "GFX/Module/GPU");
+    try temporary.dir.createDirPath(std.testing.io, "GFX/Shaders");
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "GFX/Shaders/Compute.hlsl", .data = "[numthreads(1, 1, 1)] void compute_main(uint3 id : SV_DispatchThreadID) {}" });
     try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "GFX/Package.json", .data = "{\"name\":\"GFX\",\"version\":\"1.0.0\",\"requires\":{\"silex\":\">=0.44.0\"}}\n" });
     try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "GFX/Module/GPU/Pipelines.sx", .data =
         \\public struct ComputeProgram {}
         \\func main() {
-        \\    let shader = ComputeProgram.hlsl(source: "[numthreads(1, 1, 1)] void compute_main(uint3 id : SV_DispatchThreadID) {}")
+        \\    let shader = ComputeProgram.hlsl(file: "../../Shaders/Compute.hlsl")
         \\}
     });
     const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &temporary.sub_path, "GFX" });
+    var uses: std.ArrayList(@import("EmbeddedFiles.zig").Use) = .empty;
+    var compiler = Project.Compiler.initWithPackages(allocator, std.testing.io, null);
+    compiler.shader_file_uses = &uses;
+    const source = try std.fs.path.join(allocator, &.{ root, "Module/GPU/Pipelines.sx" });
+    try std.testing.expectError(error.InvalidSource, compiler.compileTests(source));
+    const selected = try Resources.select(allocator, root, uses.items);
+    try std.testing.expectEqual(1, selected.len);
+    try std.testing.expectEqualStrings("Shaders/Compute.hlsl", selected[0]);
+
     var manager = Manager.init(allocator, std.testing.io, null);
     try std.testing.expectError(error.InvalidPackagePublication, manager.prepare(root));
     try std.testing.expectEqualStrings("Shadercross is not configured; run 'silex setup' before compiling HLSL", manager.diagnostic.?);

@@ -271,6 +271,8 @@ fn loadInput(self: anytype, builder: anytype, call: Ast.Expression.Call, source_
             const message = try std.fmt.allocPrint(self.allocator, "cannot read HLSL file '{s}': {t}", .{ path, err });
             return self.fail(expression.position, message);
         };
+        // Publication needs the requesting source even when several packages share a shader.
+        if (self.shader_file_uses) |uses| try uses.append(self.allocator, .{ .owner = owner_path, .path = path });
         try rememberShaderFile(self, path);
         try rememberIncludes(self, bytes, std.fs.path.dirname(path) orelse ".", 0);
         return .{

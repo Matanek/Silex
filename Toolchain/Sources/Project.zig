@@ -115,6 +115,7 @@ pub const Compiler = struct {
     module_cache_directory: []const u8 = ".silex/cache/v4",
     include_tests: bool = false,
     target: TargetModule.Target,
+    shader_file_uses: ?*std.ArrayList(EmbeddedFiles.Use) = null,
     shadercross_path: ?[]const u8 = null,
     shader_worker_count: u16 = 1,
     trace: ?*CompilationTrace.Reporter = null,
@@ -267,6 +268,7 @@ pub const Compiler = struct {
         analyzer.io = self.io;
         analyzer.source_files = self.files;
         analyzer.module_scope_roots = self.module_scope_roots;
+        analyzer.shader_file_uses = self.shader_file_uses;
         analyzer.shadercross_path = self.shadercross_path;
         analyzer.shader_worker_count = self.shader_worker_count;
         if (self.cache_packages) {

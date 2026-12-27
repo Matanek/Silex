@@ -24,6 +24,7 @@ Suivez une installation dès la première requête et vérifiez les packages dé
 - Après une petite édition, le mode Debug natif réutilise les fonctions machine avant leur traduction quand l’IR et ses dépendances correspondent. Le cache conserve un instantané par entrée et par cible, dans son budget existant.
 - Une modification limitée au corps d’une fonction ordinaire peut réutiliser le code déjà analysé des packages tant que les déclarations et les spécialisations qui les concernent restent identiques.
 - Le backend natif écarte les paires SIMD qui combinent un transfert flottant et un calcul. Ces paires pouvaient interrompre la compilation Debug avec `InvalidMachineProgram`.
+- `silex publish` inclut les fichiers HLSL référencés directement par les sources du package. Pour distribuer les shaders omis dans une version antérieure, publiez une nouvelle version du package.
 
 ### Impact et migration
 
