@@ -15,7 +15,7 @@ pub const Phase = enum {
     run,
 };
 
-pub const InstallPhase = enum { registry, resolve, download, extract, install, lock };
+pub const InstallPhase = enum { registry, resolve, verify, download, extract, install, lock };
 
 // std.Progress owns terminal sizing, redraws and coordination with diagnostics.
 // Initialize its process-wide root only once, lazily for interactive commands.

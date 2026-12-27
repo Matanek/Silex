@@ -62,6 +62,7 @@ pub const Release = struct {
 pub const ProgressEvent = union(enum) {
     resolve: []const u8,
     received: struct { bytes: usize, total: usize },
+    verify: struct { name: []const u8, version: Packages.Version },
     extract: struct { name: []const u8, version: Packages.Version },
     download: struct {
         file: []const u8 = "source",
@@ -866,7 +867,7 @@ const TestProgressRecorder = struct {
     fn report(context: *anyopaque, event: ProgressEvent) void {
         const self: *@This() = @ptrCast(@alignCast(context));
         switch (event) {
-            .received, .extract => {},
+            .received, .verify, .extract => {},
             .resolve => |name| {
                 if (std.mem.eql(u8, name, "GFX.UI")) self.resolved_suite = true;
                 if (std.mem.eql(u8, name, "STD")) self.std_resolutions += 1;

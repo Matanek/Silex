@@ -29,7 +29,7 @@ const digest = value => sha(JSON.stringify(canonical(value)));
 const missing = path => assert.rejects(access(path), { code: 'ENOENT' });
 let loginTicket, revoked = false, disconnect = true, dropped = false, resumed = false;
 let accessExpiresAt = Math.floor(Date.now() / 1000) + 3600, renewals = 0;
-let corrupt = '', fault, log = '', checks = 0, publicReads = 0, artifactUploads = 0;
+let corrupt = '', fault, log = '', checks = 0, publicReads = 0, payloadReads = 0, artifactUploads = 0;
 const pass = text => console.log(`ok ${++checks} - ${text}`);
 const execFileAsync = promisify(execFile);
 async function reportNativeProcesses(command) {
@@ -159,6 +159,7 @@ async function serve(request, response) {
   assert(match, `Unexpected public path: ${request.url}`);
   const publication = publications.get(match[1]); assert(publication?.published);
   if (!match[2]) return send(200, { descriptor: publication.descriptor, publication_sha256: publication.digest });
+  payloadReads++;
   const source = match[2] === '/source';
   if (!source) assert.equal(match[2], `/artifacts/${target}/Fixture`);
   let bytes = objects.get(source ? publication.descriptor.source.sha256 : artifactDigest);
@@ -250,8 +251,35 @@ try {
   const receipt = JSON.parse(await readFile(`${installed}/.silex/source.json`, 'utf8'));
   assert.equal(receipt.schema, 4); assert.equal(receipt.publication_sha256, publications.get('1.0.0').digest);
   assert.deepEqual(receipt.dependencies, []); assert.equal(receipt.artifacts[0].sha256, artifactDigest);
+  const beforeReuse = payloadReads;
+  assert.equal(beforeReuse, 2);
   const repeated = await success(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
   assert.match(repeated, /0 installed, 1 already installed/);
+  assert.equal(payloadReads, beforeReuse, 'reinstall fetched a source archive or artifact');
+  assert.match(repeated, /\[verify\] RegistryProbe@1\.0\.0/);
+  assert.doesNotMatch(repeated, /\[(download|extract|install)\]/);
+  for (const relative of ['Package.json', 'Module/Value.sx', 'Module/Message é.txt',
+    `Boundary/${target}/fixture.a`, '.silex/source.json']) {
+    const file = resolve(installed, relative);
+    const original = await readFile(file);
+    try {
+      await writeFile(file, Buffer.alloc(original.length, 0x3f));
+      const invalid = await run(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+      assert.equal(invalid.code, 1, invalid.output);
+      assert.doesNotMatch(invalid.output, /\[ready\]/);
+      assert.equal(payloadReads, beforeReuse);
+    } finally { await writeFile(file, original); }
+  }
+  const sourceFile = resolve(installed, 'Module/Value.sx');
+  const moved = resolve(root, 'saved-source');
+  await rename(sourceFile, moved);
+  try {
+    const incomplete = await run(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+    assert.equal(incomplete.code, 1, incomplete.output);
+    assert.match(incomplete.output, /cannot read installed file/);
+    assert.equal(payloadReads, beforeReuse);
+  } finally { await rename(moved, sourceFile); }
+  pass('reinstallation verifies local files and receipts without fetching any payload');
   pass('anonymous empty-store installation preserves exact sources, target artifact and publication receipt');
   const app = await localRoot('App');
   await writeFile(`${app}/Package.json`, JSON.stringify({ sources: '.', dependencies: { RegistryProbe: '=1.0.0' } }));

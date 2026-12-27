@@ -343,15 +343,38 @@ pub const Client = struct {
     ) !PackageStore.InstallResult {
         const package = publication_data.package;
         const descriptor = publication_data.descriptor;
-        self.report(.{ .download = .{ .name = package.name, .version = package.version, .size = descriptor.source.size } });
-        const bytes = try self.source(package.name, package.version, descriptor.source);
-        self.report(.{ .extract = .{ .name = package.name, .version = package.version } });
         const expected = try self.allocator.alloc(Archive.ExpectedFile, descriptor.files.len);
         for (descriptor.files, expected) |file, *item| item.* = .{
             .path = file.path,
             .size = file.size,
             .sha256 = file.sha256,
         };
+        var acquired: std.ArrayList(Packages.ManifestArtifact) = .empty;
+        for (descriptor.artifacts) |artifact| {
+            if (!std.mem.eql(u8, artifact.target, target.name())) continue;
+            try acquired.append(self.allocator, .{ .target = artifact.target, .name = artifact.name,
+                .path = artifact.path, .sha256 = artifact.sha256 });
+        }
+        const proof: PackageStore.RegistryPublicationProof = .{
+            .files = expected,
+            .origin = self.origin,
+            .publication_sha256 = publication_data.digest,
+            .source_sha256 = descriptor.source.sha256,
+            .dependencies = dependencies,
+            .artifacts = acquired.items,
+            .extensions = package.extensions,
+            .catalogs = package.catalogs,
+        };
+        self.report(.{ .verify = .{ .name = package.name, .version = package.version } });
+        const existing = store.reusePublished(package, target, proof) catch |err| switch (err) {
+            error.InvalidPackageStore => return self.fail(store.diagnostic orelse "invalid installed package"),
+            else => return err,
+        };
+        if (existing) |result| return result;
+
+        self.report(.{ .download = .{ .name = package.name, .version = package.version, .size = descriptor.source.size } });
+        const bytes = try self.source(package.name, package.version, descriptor.source);
+        self.report(.{ .extract = .{ .name = package.name, .version = package.version } });
         const files = Archive.decode(self.allocator, bytes, expected) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return self.fail("registry source archive does not match its file inventory"),
@@ -381,22 +404,8 @@ pub const Client = struct {
             } });
             try self.downloadBlob(route, path, .{ .sha256 = artifact.sha256, .size = artifact.size });
         }
-        var acquired: std.ArrayList(Packages.ManifestArtifact) = .empty;
-        for (descriptor.artifacts) |artifact| {
-            if (!std.mem.eql(u8, artifact.target, target.name())) continue;
-            try acquired.append(self.allocator, .{ .target = artifact.target, .name = artifact.name,
-                .path = artifact.path, .sha256 = artifact.sha256 });
-        }
         self.report(.{ .install = .{ .name = package.name, .version = package.version } });
-        return store.installPublished(staging, target, .{ .registry = .{
-            .origin = self.origin,
-            .publication_sha256 = publication_data.digest,
-            .source_sha256 = descriptor.source.sha256,
-            .dependencies = dependencies,
-            .artifacts = acquired.items,
-            .extensions = package.extensions,
-            .catalogs = package.catalogs,
-        } }) catch |err| switch (err) {
+        return store.installPublished(staging, target, .{ .registry = proof }) catch |err| switch (err) {
             error.InvalidPackageStore => self.fail(store.diagnostic orelse "invalid registry package"),
             else => |other| other,
         };

@@ -676,6 +676,11 @@ fn reportPackageProgress(context: *anyopaque, event: PackageRegistry.ProgressEve
         .resolve => |name| progress.package(.resolve, name, null),
         .received => |transfer| progress.received(transfer.bytes, transfer.total),
         .download => |package| progress.download(package.name, package.version.major, package.version.minor, package.version.patch, package.file, package.size),
+        .verify => |package| progress.package(.verify, package.name, .{
+            .major = package.version.major,
+            .minor = package.version.minor,
+            .patch = package.version.patch,
+        }),
         .extract => |package| progress.package(.extract, package.name, .{
             .major = package.version.major,
             .minor = package.version.minor,

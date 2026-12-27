@@ -367,7 +367,7 @@ fn safeRelativePath(path: []const u8) bool {
     return true;
 }
 
-fn matchesHash(io: Io, path: []const u8, expected: [32]u8) !bool {
+pub fn matchesHash(io: Io, path: []const u8, expected: [32]u8) !bool {
     const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return err,

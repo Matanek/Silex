@@ -1,4 +1,5 @@
 const std = @import("std");
+const Archive = @import("PackageArchive.zig");
 const Artifacts = @import("Artifacts.zig");
 const Modules = @import("Modules.zig");
 const Packages = @import("Packages.zig");
@@ -29,6 +30,7 @@ pub const GitPublicationProof = struct {
 };
 
 pub const RegistryPublicationProof = struct {
+    files: []const Archive.ExpectedFile,
     origin: []const u8,
     publication_sha256: []const u8,
     source_sha256: []const u8,
@@ -103,6 +105,41 @@ pub const Manager = struct {
         return self.installWithProof(source, target, proof);
     }
 
+    /// Registry metadata already identifies the expected package before extraction.
+    pub fn reusePublished(
+        self: *Manager,
+        package: Packages.ManifestInfo,
+        target: TargetModule.Target,
+        proof: RegistryPublicationProof,
+    ) !?InstallResult {
+        self.diagnostic = null;
+        const folder = try packageFolder(self.allocator, package);
+        const destination = try std.fs.path.join(self.allocator, &.{ self.packages_root, folder });
+        return self.existingInstallation(destination, package, target, .{ .registry = proof });
+    }
+
+    fn existingInstallation(
+        self: *Manager,
+        destination: []const u8,
+        package: Packages.ManifestInfo,
+        target: TargetModule.Target,
+        proof: ?PublicationProof,
+    ) !?InstallResult {
+        if (!try exists(self.io, destination)) return null;
+        const existing = try self.inspect(destination);
+        if (!std.mem.eql(u8, existing.name, package.name) or !existing.version.eql(package.version)) {
+            return self.failFmt("installed package folder '{s}' has inconsistent contents", .{std.fs.path.basename(destination)});
+        }
+        if (proof) |publication| try self.verifyReceipt(destination, existing, publication);
+        const artifacts = try self.prepareArtifacts(destination, target);
+        return .{
+            .package = existing,
+            .destination = destination,
+            .artifacts = artifacts,
+            .installed = false,
+        };
+    }
+
     fn installWithProof(
         self: *Manager,
         source: []const u8,
@@ -121,20 +158,7 @@ pub const Manager = struct {
         }
         const folder = try packageFolder(self.allocator, package);
         const destination = try std.fs.path.join(self.allocator, &.{ self.packages_root, folder });
-        if (try exists(self.io, destination)) {
-            const existing = try self.inspect(destination);
-            if (!std.mem.eql(u8, existing.name, package.name) or !existing.version.eql(package.version)) {
-                return self.failFmt("installed package folder '{s}' has inconsistent contents", .{folder});
-            }
-            if (proof) |publication| try self.verifyReceipt(destination, existing, publication);
-            const artifacts = try self.prepareArtifacts(destination, target);
-            return .{
-                .package = existing,
-                .destination = destination,
-                .artifacts = artifacts,
-                .installed = false,
-            };
-        }
+        if (try self.existingInstallation(destination, package, target, proof)) |existing| return existing;
 
         try Io.Dir.cwd().createDirPath(self.io, self.packages_root);
         const staging_folder = try std.fmt.allocPrint(self.allocator, ".{s}.installing", .{folder});
@@ -252,6 +276,20 @@ pub const Manager = struct {
                     !equalStrings(receipt.catalogs, publication.catalogs))
                 {
                     return self.failFmt("installed package '{s}' does not match its source proof; remove it and reinstall", .{package.name});
+                }
+                // The receipt alone cannot detect edits to the installed sources.
+                for (publication.files) |file| {
+                    const local = try std.fs.path.join(self.allocator, &.{ root, file.path });
+                    var expected: [32]u8 = undefined;
+                    if (file.sha256.len != 64) return self.failFmt("invalid checksum for '{s}'", .{file.path});
+                    _ = std.fmt.hexToBytes(&expected, file.sha256) catch
+                        return self.failFmt("invalid checksum for '{s}'", .{file.path});
+                    const stat = Io.Dir.cwd().statFile(self.io, local, .{ .follow_symlinks = false }) catch
+                        return self.failFmt("cannot read installed file '{s}'; remove the package and reinstall", .{local});
+                    if (stat.kind != .file or stat.size != file.size or !try Artifacts.matchesHash(self.io, local, expected)) return self.failFmt(
+                        "installed package '{s}' has a missing or modified file '{s}'; remove it and reinstall",
+                        .{ package.name, file.path },
+                    );
                 }
             },
         }
@@ -583,6 +621,7 @@ test "registry publication receipt preserves provenance and rejects source chang
         .origin = "https://registry.silex-lang.org",
         .publication_sha256 = digest,
         .source_sha256 = digest,
+        .files = &.{},
         .extensions = &.{},
         .catalogs = &.{"Runtime.Tools"},
     } };
