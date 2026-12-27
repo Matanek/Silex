@@ -6,7 +6,13 @@ française, puis sa traduction anglaise dans `CHANGELOG.md`. Les changements en
 cours sont consignés sous `## [Unreleased]`, puis regroupés lors de la release.
 Cet historique éditorial commence à la version 0.44.1.
 
-## [Unreleased]
+## [0.49.0] - 2026-12-27
+
+### Pourquoi mettre à jour ?
+
+Suivez une installation dès la première requête et vérifiez les packages déjà présents sans télécharger à nouveau leurs fichiers. Le compilateur réutilise davantage de travail après une modification locale.
+
+### Changements
 
 - `silex install` consulte les listes de versions des membres d’une suite en parallèle. Il réutilise les métadonnées locales lorsque leur empreinte correspond à celle du registre.
 - `silex install` vérifie les copies locales des versions sélectionnées par le registre public et réutilise leurs sources et artefacts intacts sans les télécharger à nouveau.
@@ -18,6 +24,10 @@ Cet historique éditorial commence à la version 0.44.1.
 - Après une petite édition, le mode Debug natif réutilise les fonctions machine avant leur traduction quand l’IR et ses dépendances correspondent. Le cache conserve un instantané par entrée et par cible, dans son budget existant.
 - Une modification limitée au corps d’une fonction ordinaire peut réutiliser le code déjà analysé des packages tant que les déclarations et les spécialisations qui les concernent restent identiques.
 - Le backend natif écarte les paires SIMD qui combinent un transfert flottant et un calcul. Ces paires pouvaient interrompre la compilation Debug avec `InvalidMachineProgram`.
+
+### Impact et migration
+
+Aucune modification du code Silex n’est nécessaire. Les scripts qui lisent `stderr` doivent accepter les lignes de progression de `silex install`, même après redirection. Utilisez le code de sortie pour déterminer si la commande a réussi. Le registre reste nécessaire pour découvrir les versions disponibles.
 
 ## [0.48.0] - 2026-11-09
 

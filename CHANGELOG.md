@@ -6,7 +6,13 @@ required changes. Each release candidate adds its French entry first in
 is recorded under `## [Unreleased]` and consolidated when preparing a release.
 This editorial history starts with version 0.44.1.
 
-## [Unreleased]
+## [0.49.0] - 2026-12-27
+
+### Why upgrade?
+
+Follow an installation from the first request and verify installed packages without downloading their files again. The compiler reuses more work after local edits.
+
+### Changes
 
 - `silex install` fetches suite members’ version lists in parallel and reuses local metadata when its digest matches the registry.
 - `silex install` verifies local copies of versions selected from the public registry and reuses intact sources and artifacts without downloading them again.
@@ -18,6 +24,10 @@ This editorial history starts with version 0.44.1.
 - After a small edit, native Debug builds reuse machine functions before lowering when their IR and dependencies match. The cache keeps one snapshot per entry and target within its existing budget.
 - An edit confined to an ordinary function body can reuse previously analyzed package code when the relevant declarations and specializations stay the same.
 - The native backend rejects SIMD pairs that mix a floating-point transfer with an arithmetic operation. These pairs could stop Debug compilation with `InvalidMachineProgram`.
+
+### Impact and migration
+
+No Silex source changes are required. Scripts that read `stderr` should accept progress lines from `silex install` even when redirected. Use the exit code to determine whether the command succeeded. Version discovery still requires a registry connection.
 
 ## [0.48.0] - 2026-11-09
 
