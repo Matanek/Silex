@@ -15,7 +15,7 @@ pub const Phase = enum {
     run,
 };
 
-pub const InstallPhase = enum { registry, resolve, download, install };
+pub const InstallPhase = enum { registry, resolve, download, extract, install, lock };
 
 // std.Progress owns terminal sizing, redraws and coordination with diagnostics.
 // Initialize its process-wide root only once, lazily for interactive commands.
@@ -167,9 +167,14 @@ pub const Build = struct {
 pub const Install = struct {
     activity: Activity,
     completed: usize = 0,
+    installed: usize = 0,
+    started_at: i96,
+    transfer: [512]u8 = undefined,
+    transfer_len: usize = 0,
+    last_percent: usize = 0,
 
     pub fn init(io: Io) Install {
-        return .{ .activity = Activity.init(io) };
+        return .{ .activity = Activity.init(io), .started_at = Io.Clock.awake.now(io).nanoseconds };
     }
 
     pub fn isInteractive(self: *const Install) bool {
@@ -177,8 +182,48 @@ pub const Install = struct {
     }
 
     pub fn source(self: *Install, phase: InstallPhase, detail: []const u8) void {
-        self.activity.message(@tagName(phase), detail);
+        // Keep milestones even when a fast step finishes before the first redraw.
+        var buffer: [1024]u8 = undefined;
+        const clean = buffer[0..@min(buffer.len, detail.len)];
+        @memcpy(clean, detail[0..clean.len]);
+        for (clean) |*byte| {
+            if (byte.* < 0x20 or byte.* == 0x7f) byte.* = ' ';
+        }
+        std.debug.print("silex: [{t}] {s}\n", .{ phase, clean });
+        if (self.activity.animated) self.activity.message(@tagName(phase), clean);
         self.activity.node.setCompletedItems(self.completed);
+    }
+
+    pub fn download(self: *Install, name: []const u8, major: u32, minor: u32, patch: u32, file: []const u8, size: ?usize) void {
+        self.last_percent = 0;
+        var writer = Io.Writer.fixed(&self.transfer);
+        writer.print("{s}@{d}.{d}.{d} {s}", .{ name, major, minor, patch, file }) catch {};
+        self.transfer_len = writer.end;
+        if (size) |total| writer.print(" ({Bi:.1})", .{total}) catch {};
+        self.source(.download, self.transfer[0..writer.end]);
+    }
+
+    pub fn received(self: *Install, bytes: usize, total: usize) void {
+        if (total == 0 or bytes > total) return;
+        const percent: usize = @intCast(@as(u64, bytes) * 100 / total);
+        if (percent == self.last_percent) return;
+        const milestone = percent / 25 != self.last_percent / 25;
+        self.last_percent = percent;
+        if (!self.activity.animated and (!milestone or total < 1024 * 1024)) return;
+        var buffer: [600]u8 = undefined;
+        const label = std.fmt.bufPrint(&buffer, "{d}% {Bi:.1}/{Bi:.1} {s}", .{ percent, bytes, total, self.transfer[0..self.transfer_len] }) catch return;
+        if (self.activity.animated) {
+            self.activity.message("download", label);
+        } else {
+            self.source(.download, label);
+        }
+    }
+
+    pub fn summary(self: *Install) void {
+        self.finish();
+        const ns = Io.Clock.awake.now(self.activity.io).nanoseconds - self.started_at;
+        const seconds: f64 = @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
+        std.debug.print("silex: {d} installed, {d} already installed in {d:.2}s\n", .{ self.installed, self.completed - self.installed, seconds });
     }
 
     pub fn package(self: *Install, phase: InstallPhase, name: []const u8, version: ?struct { major: u32, minor: u32, patch: u32 }) void {
@@ -195,8 +240,8 @@ pub const Install = struct {
 
     pub fn complete(self: *Install, name: []const u8, version: struct { major: u32, minor: u32, patch: u32 }, installed: bool) void {
         self.completed += 1;
+        if (installed) self.installed += 1;
         self.activity.node.setCompletedItems(self.completed);
-        if (!self.activity.enabled) return;
         std.debug.print("silex: [ready] {s}@{d}.{d}.{d} ({s})\n", .{
             name,                                                version.major, version.minor, version.patch,
             if (installed) "installed" else "already installed",

@@ -8,7 +8,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "install")) {
         var progress = Progress.Install.init(init.io);
         defer progress.finish();
-        progress.package(.download, "Example", .{ .major = 1, .minor = 0, .patch = 0 });
+        progress.download("Example", 1, 0, 0, "source", 2097152);
+        progress.received(1048576, 2097152);
         try std.Io.sleep(init.io, .fromMilliseconds(1300), .awake);
         progress.complete("Example", .{ .major = 1, .minor = 0, .patch = 0 }, true);
         progress.package(.install, "Second", null);

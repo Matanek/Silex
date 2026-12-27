@@ -234,14 +234,24 @@ try {
   await success(author, ['logout']); assert(revoked);
   await rename(packageRoot, resolve(root, 'retained-origin'));
   await missing(resolve(reader, 'data')); await missing(resolve(reader, 'auth'));
-  await success(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+  const firstInstall = await success(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+  let cursor = 0;
+  for (const step of ['[registry] RegistryProbe', '[resolve] RegistryProbe',
+    '[download] RegistryProbe@1.0.0 source', '[extract] RegistryProbe@1.0.0',
+    '[download] RegistryProbe@1.0.0 Fixture', '[install] RegistryProbe@1.0.0',
+    '[ready] RegistryProbe@1.0.0 (installed)', '1 installed, 0 already installed']) {
+    const index = firstInstall.indexOf(step, cursor);
+    assert(index >= 0, firstInstall);
+    cursor = index + step.length;
+  }
   const installed = resolve(reader, 'data/packages/RegistryProbe@1.0.0');
   for (const [path, bytes] of expectations.get('1.0.0')) assert.deepEqual(await readFile(`${installed}/${path}`), bytes);
   assert.deepEqual(await readFile(`${installed}/Boundary/${target}/fixture.a`), artifact);
   const receipt = JSON.parse(await readFile(`${installed}/.silex/source.json`, 'utf8'));
   assert.equal(receipt.schema, 4); assert.equal(receipt.publication_sha256, publications.get('1.0.0').digest);
   assert.deepEqual(receipt.dependencies, []); assert.equal(receipt.artifacts[0].sha256, artifactDigest);
-  await success(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+  const repeated = await success(reader, ['install', 'RegistryProbe@1.0.0', '--target', target]);
+  assert.match(repeated, /0 installed, 1 already installed/);
   pass('anonymous empty-store installation preserves exact sources, target artifact and publication receipt');
   const app = await localRoot('App');
   await writeFile(`${app}/Package.json`, JSON.stringify({ sources: '.', dependencies: { RegistryProbe: '=1.0.0' } }));
@@ -264,6 +274,7 @@ try {
     corrupt = kind; const victim = await localRoot(`corrupt-${kind}`);
     const result = await run(victim, ['install', 'RegistryProbe@1.1.0', '--target', target]);
     assert.equal(result.code, 1, result.output);
+    assert.doesNotMatch(result.output, /\[ready\]|already installed in/);
     assert.match(result.output, kind === 'source' ? /source does not match its descriptor/ : /cannot download or verify registry artifact/);
     await missing(resolve(victim, 'data/packages/RegistryProbe@1.1.0'));
   }

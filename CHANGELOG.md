@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- `silex install` reports progress from the first request, shows individual download progress in the terminal and summarizes package counts and elapsed time. Redirected output retains the steps without animation.
 - Cascaded system registrations resolve named callbacks in their declaring module when another module exposes the same function name.
 - Shader reflection and target code generation reuse one SPIR-V compilation per HLSL stage.
 - HLSL compilation can overlap semantic analysis, reducing the frontend's wait without storing any additional shader artifacts.

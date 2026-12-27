@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- `silex install` affiche les étapes de l’installation dès la première requête, la progression de chaque téléchargement dans le terminal et un bilan chronométré. La sortie redirigée conserve les étapes sans animation.
 - Les enregistrements de systèmes en cascade résolvent leurs fonctions dans le module déclarant quand un autre module expose le même nom.
 - La réflexion et la génération du code cible partagent une seule compilation SPIR-V par étape HLSL.
 - La compilation HLSL peut se poursuivre pendant l’analyse sémantique. Les sorties intermédiaires des shaders restent temporaires.

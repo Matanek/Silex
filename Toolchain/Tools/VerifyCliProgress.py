@@ -87,6 +87,7 @@ def main():
     for mode, width, term in (("build", 100, "xterm-256color"),
                               ("install", 100, "xterm-256color"),
                               ("build", 35, "xterm-256color"),
+                              ("install", 100, "dumb"),
                               ("build", 100, "dumb")):
         text = capture(probe, mode, width, term)
         if term != "dumb":
@@ -103,14 +104,21 @@ def main():
         else:
             assert "[ready] Example@1.0.0 (installed)" in screen, screen
             assert "[failed] Second: test diagnostic" in screen, screen
-            assert "[1]" in text
+            assert "50%" in text, repr(text)
+            if term != "dumb":
+                assert "[1]" in text
         print(f"{mode}, {width} columns, {term}: PASS", flush=True)
     for mode in ("build", "install"):
         result = subprocess.run([str(probe), mode], capture_output=True,
                                 text=True, check=True, timeout=15)
-        assert "[analyze]" not in result.stderr and "[download]" not in result.stderr
+        assert "[analyze]" not in result.stderr
+        if mode == "install":
+            assert "[download] Example@1.0.0 source" in result.stderr
+            assert result.stderr.count("50%") == 1
+            assert "[ready] Example@1.0.0 (installed)" in result.stderr
+            assert not result.stdout
         assert "\x1b" not in result.stderr
-    print("redirected stderr stays free of progress: PASS")
+    print("redirected install milestones without animation: PASS")
 
 
 if __name__ == "__main__":

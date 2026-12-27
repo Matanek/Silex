@@ -141,6 +141,11 @@ pub const Client = struct {
     io: Io,
     origin: []const u8,
     diagnostic: ?[]const u8 = null,
+    progress: ?PackageRegistry.ProgressReporter = null,
+
+    fn report(self: *Client, event: PackageRegistry.ProgressEvent) void {
+        if (self.progress) |reporter| reporter.report(event);
+    }
 
     pub fn install(
         self: *Client,
@@ -205,6 +210,7 @@ pub const Client = struct {
     }
 
     fn selectSuiteMember(self: *Client, name: []const u8, parent: Packages.ManifestInfo, toolchain: Packages.Version) !Publication {
+        self.report(.{ .resolve = name });
         const listing = try self.versions(name);
         var chosen: ?Publication = null;
         for (listing) |item| {
@@ -230,6 +236,7 @@ pub const Client = struct {
         constraint: ?Packages.Constraint,
         toolchain: Packages.Version,
     ) !Publication {
+        self.report(.{ .resolve = name });
         const listing = try self.versions(name);
         var best: ?ListedVersion = null;
         for (listing) |item| {
@@ -295,13 +302,14 @@ pub const Client = struct {
         }
         const result = try self.installPublication(publication_data, target, cache_root, store, dependencies);
         try installed.put(self.allocator, package.name, result);
+        self.report(.{ .complete = .{ .name = package.name, .version = package.version, .installed = result.installed } });
         return result;
     }
 
     pub fn versions(self: *Client, name: []const u8) ![]const ListedVersion {
         if (!Modules.validName(name)) return self.fail("invalid package name");
         const path = try std.fmt.allocPrint(self.allocator, "/v2/packages/{s}", .{name});
-        return parseListing(self.allocator, try self.get(path, 1024 * 1024), name) catch
+        return parseListing(self.allocator, try self.get(path, 1024 * 1024, false), name) catch
             return self.fail("registry returned an invalid package version list");
     }
 
@@ -309,7 +317,7 @@ pub const Client = struct {
         if (!Modules.validName(name)) return self.fail("invalid package name");
         const path = try std.fmt.allocPrint(self.allocator, "/v2/packages/{s}/versions/{d}.{d}.{d}",
             .{ name, listed.version.major, listed.version.minor, listed.version.patch });
-        return parsePublication(self.allocator, self.io, try self.get(path, 1024 * 1024),
+        return parsePublication(self.allocator, self.io, try self.get(path, 1024 * 1024, false),
             name, listed.version, listed.digest, toolchain) catch |err| switch (err) {
             error.IncompatibleToolchain => error.IncompatibleToolchain,
             error.OutOfMemory => error.OutOfMemory,
@@ -320,7 +328,7 @@ pub const Client = struct {
     pub fn source(self: *Client, name: []const u8, version: Packages.Version, blob: Blob) ![]const u8 {
         const path = try std.fmt.allocPrint(self.allocator, "/v2/packages/{s}/versions/{d}.{d}.{d}/source",
             .{ name, version.major, version.minor, version.patch });
-        const bytes = try self.get(path, blob.size);
+        const bytes = try self.get(path, blob.size, true);
         if (bytes.len != blob.size or !matches(bytes, blob.sha256)) return self.fail("registry source does not match its descriptor");
         return bytes;
     }
@@ -335,7 +343,9 @@ pub const Client = struct {
     ) !PackageStore.InstallResult {
         const package = publication_data.package;
         const descriptor = publication_data.descriptor;
+        self.report(.{ .download = .{ .name = package.name, .version = package.version, .size = descriptor.source.size } });
         const bytes = try self.source(package.name, package.version, descriptor.source);
+        self.report(.{ .extract = .{ .name = package.name, .version = package.version } });
         const expected = try self.allocator.alloc(Archive.ExpectedFile, descriptor.files.len);
         for (descriptor.files, expected) |file, *item| item.* = .{
             .path = file.path,
@@ -366,6 +376,9 @@ pub const Client = struct {
             const route = try std.fmt.allocPrint(self.allocator,
                 "/v2/packages/{s}/versions/{d}.{d}.{d}/artifacts/{s}/{s}",
                 .{ package.name, package.version.major, package.version.minor, package.version.patch, artifact.target, artifact.name });
+            self.report(.{ .download = .{
+                .name = package.name, .version = package.version, .file = artifact.name, .size = artifact.size,
+            } });
             try self.downloadBlob(route, path, .{ .sha256 = artifact.sha256, .size = artifact.size });
         }
         var acquired: std.ArrayList(Packages.ManifestArtifact) = .empty;
@@ -374,6 +387,7 @@ pub const Client = struct {
             try acquired.append(self.allocator, .{ .target = artifact.target, .name = artifact.name,
                 .path = artifact.path, .sha256 = artifact.sha256 });
         }
+        self.report(.{ .install = .{ .name = package.name, .version = package.version } });
         return store.installPublished(staging, target, .{ .registry = .{
             .origin = self.origin,
             .publication_sha256 = publication_data.digest,
@@ -429,6 +443,7 @@ pub const Client = struct {
             if (length == 0) break;
             if (length > blob.size - count) return error.InvalidRegistryArtifact;
             count += length;
+            self.report(.{ .received = .{ .bytes = count, .total = blob.size } });
             hasher.update(buffer[0..length]);
             try file.writeStreamingAll(self.io, buffer[0..length]);
         }
@@ -439,7 +454,7 @@ pub const Client = struct {
         try file.sync(self.io);
     }
 
-    fn get(self: *Client, path: []const u8, limit: usize) ![]const u8 {
+    fn get(self: *Client, path: []const u8, limit: usize, track: bool) ![]const u8 {
         if (limit > Archive.maximum_source_size) return self.fail("registry response exceeds source limit");
         const url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.origin, path });
         const output = try self.allocator.alloc(u8, limit + 1);
@@ -447,7 +462,7 @@ pub const Client = struct {
         var buffer: [2]Event = undefined;
         var race = Io.Select(Event).init(self.io, &buffer);
         defer race.cancelDiscard();
-        try race.concurrent(.response, fetch, .{ self, url, output });
+        try race.concurrent(.response, fetch, .{ self, url, output, track });
         try race.concurrent(.timeout, Io.sleep, .{ self.io, Io.Duration.fromSeconds(30), .boot });
         const length = switch (try race.await()) {
             .response => |response| response catch return self.fail("cannot read the public package registry"),
@@ -457,7 +472,7 @@ pub const Client = struct {
         return output[0..length];
     }
 
-    fn fetch(self: *Client, url: []const u8, output: []u8) !usize {
+    fn fetch(self: *Client, url: []const u8, output: []u8, track: bool) !usize {
         var client: std.http.Client = .{ .allocator = self.network_allocator, .io = self.io };
         defer client.deinit();
         var request = try client.request(.GET, try std.Uri.parse(url), .{
@@ -480,9 +495,13 @@ pub const Client = struct {
                 if (try reader.readSliceShort(&extra) != 0) return error.RegistryResponseTooLong;
                 break;
             }
-            const read = try reader.readSliceShort(output[length..]);
+            const end = if (track) @min(output.len, length + 64 * 1024) else output.len;
+            const read = try reader.readSliceShort(output[length..end]);
             length += read;
             if (read == 0) break;
+            // The final byte is reserved for detecting an oversized response.
+            if (track and length < output.len)
+                self.report(.{ .received = .{ .bytes = length, .total = output.len - 1 } });
         }
         return length;
     }

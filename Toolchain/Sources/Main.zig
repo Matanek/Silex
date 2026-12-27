@@ -422,12 +422,13 @@ fn installPackage(init: std.process.Init, allocator: std.mem.Allocator, args: []
     if (!local_source and selected.v2) {
         const project_root = try Io.Dir.cwd().realPathFileAlloc(init.io, ".", allocator);
         const requested_version = try std.fmt.allocPrint(allocator, "{d}.{d}.{d}", .{ result.package.version.major, result.package.version.minor, result.package.version.patch });
-        _ = PackageLock.writeProject(allocator, init.io, project_root, packages_root, .{ .name = result.package.name, .version = requested_version }) catch |err| {
+        const locked = PackageLock.writeProject(allocator, init.io, project_root, packages_root, .{ .name = result.package.name, .version = requested_version }) catch |err| {
             std.debug.print("silex: package installed, but its project lock could not be written: {t}\n", .{err});
             return 1;
         };
+        if (locked) progress.source(.lock, "Silex.lock.json");
     }
-    progress.finish();
+    progress.summary();
     std.debug.print("silex: {s} {s}@{d}.{d}.{d} in {s}\n", .{
         if (result.installed) "installed" else "already installed",
         result.package.name,
@@ -473,13 +474,18 @@ fn installPackageOperand(
             },
             else => return err,
         };
+        progress.complete(result.package.name, .{
+            .major = result.package.version.major, .minor = result.package.version.minor, .patch = result.package.version.patch,
+        }, result.installed);
         if (development and result.package.dev_dependencies.len != 0) {
+            progress.source(.registry, "development dependencies");
             if (try publicRegistryOrigin(init)) |origin| {
                 var public_registry: PackageRegistryV2.Client = .{
                     .allocator = allocator,
                     .network_allocator = init.gpa,
                     .io = init.io,
                     .origin = origin,
+                    .progress = packageProgressReporter(progress),
                 };
                 public_registry.installDevelopmentDependencies(
                     result.package.dev_dependencies,
@@ -530,17 +536,18 @@ fn installPackageOperand(
         return null;
     };
     const cache_root = try packageRegistryCacheRoot(allocator, packages_root);
+    progress.source(.registry, request.name);
     const v2_origin = publicRegistryOrigin(init) catch |err| {
         std.debug.print("silex: cannot select public registry protocol: {t}\n", .{err});
         return null;
     };
     if (v2_origin) |origin| {
-        progress.source(.registry, origin);
         var public_registry: PackageRegistryV2.Client = .{
             .allocator = allocator,
             .network_allocator = init.gpa,
             .io = init.io,
             .origin = origin,
+            .progress = packageProgressReporter(progress),
         };
         const installed = public_registry.install(
             request,
@@ -561,7 +568,7 @@ fn installPackageOperand(
     var registry = PackageRegistry.Client.init(allocator, init.gpa, init.io, cache_root);
     registry.setProgress(packageProgressReporter(progress));
     const location = init.environ_map.get("SILEX_REGISTRY") orelse PackageRegistry.default_location;
-    progress.source(.registry, location);
+    progress.source(.registry, "loading index");
     const registry_index = registry.load(location) catch |err| switch (err) {
         error.InvalidRegistry => {
             std.debug.print("silex: cannot use package registry: {s}\n", .{registry.diagnostic orelse "invalid registry"});
@@ -646,7 +653,7 @@ fn loadPackageRegistry(
     };
     var registry = PackageRegistry.Client.init(allocator, init.gpa, init.io, cache_root);
     const location = init.environ_map.get("SILEX_REGISTRY") orelse PackageRegistry.default_location;
-    progress.source(.registry, location);
+    progress.source(.registry, "loading index");
     return registry.load(location) catch |err| switch (err) {
         error.InvalidRegistry => {
             std.debug.print("silex: cannot use package registry: {s}\n", .{registry.diagnostic orelse "invalid registry"});
@@ -667,7 +674,9 @@ fn reportPackageProgress(context: *anyopaque, event: PackageRegistry.ProgressEve
     const progress: *CliProgress.Install = @ptrCast(@alignCast(context));
     switch (event) {
         .resolve => |name| progress.package(.resolve, name, null),
-        .download => |package| progress.package(.download, package.name, .{
+        .received => |transfer| progress.received(transfer.bytes, transfer.total),
+        .download => |package| progress.download(package.name, package.version.major, package.version.minor, package.version.patch, package.file, package.size),
+        .extract => |package| progress.package(.extract, package.name, .{
             .major = package.version.major,
             .minor = package.version.minor,
             .patch = package.version.patch,
