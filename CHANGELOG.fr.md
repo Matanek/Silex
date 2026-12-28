@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- Sur les machines disposant d’au moins cinq cœurs, les compilations avec cache peuvent résoudre les paquets pendant la lecture du compilateur. Les lectures anticipées privilégient les fragments des catalogues sans réduire les vérifications.
 - Après un échec du cache, le compilateur réutilise le graphe des paquets et des modules vérifié pendant la même invocation. Il partage certaines lectures de catalogues et intègre le graphe dans la clé de l’exécutable, même lorsque les fichiers actifs restent identiques. Une édition qui conserve la même liste de dépendances évite de réécrire cette liste dans le cache.
 - Le compilateur évite des vérifications redondantes lorsque les répertoires de variantes sont absents. Il parcourt les racines de modules et lit les sources des catalogues en parallèle sur les grands projets, tout en conservant l’ordre des diagnostics.
 - Après une édition, le compilateur détecte plus tôt les sources modifiées et lit en parallèle les grands ensembles de fichiers. Il vérifie toujours chaque fichier indexé avant de réutiliser un exécutable. Le nouveau format de cache exige une première reconstruction.

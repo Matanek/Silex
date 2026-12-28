@@ -137,17 +137,20 @@ pub fn discoverCatalogContributions(self: anytype, pending: ?*CompilationCache.P
     const Workers = @import("../Workers.zig");
     const reuse = if (pending) |job| job.matchesIndex(self.index) else false;
     var inputs: std.ArrayList(CatalogInput) = .empty;
+    var unread: usize = 0;
     for (self.index.providers, 0..) |provider, module| {
         if (provider.origin != .portable) continue;
         const package_name = self.packages.packages[provider.owner].name orelse continue;
         if (!std.mem.eql(u8, provider.name, package_name)) continue;
+        const cached = if (reuse) pending.?.catalogSource(module, provider.path) else null;
+        if (cached == null) unread += 1;
         try inputs.append(self.allocator, .{
             .module = module,
             .path = provider.path,
-            .cached = if (reuse) pending.?.catalogSource(module, provider.path) else null,
+            .cached = cached,
         });
     }
-    const count = @max(1, @min(Workers.max_count, self.discovery_workers, inputs.items.len / 8));
+    const count = @max(1, @min(Workers.max_count, self.discovery_workers, unread / 8));
     var cursor = std.atomic.Value(usize).init(0);
     var readers: [Workers.max_count]CatalogReader = undefined;
     for (readers[0..count]) |*reader| reader.* = .{ .allocator = self.allocator, .io = self.io, .inputs = inputs.items, .cursor = &cursor };

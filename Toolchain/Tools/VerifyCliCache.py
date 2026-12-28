@@ -131,20 +131,35 @@ def verify_parallel_discovery(compiler):
         assert build(1, "miss", b"74") == build(4, "hit_before_frontend", b"74")
         helper.write_text("public func answer() int { return 75 }\n")
         source.write_text(source.read_text() + "\n")
-        edited = build(4, "miss", b"75")
+        edited = build(8, "miss", b"75")
         assert edited == build(1, "hit_before_frontend", b"75")
         subprocess.run(cmd + ["--nocache"], check=True, env=env)
         assert edited == program.read_bytes()
+        # A failed startup resolution must not authorize the old executable
+        # or replace the normal diagnostic with a speculative one.
+        manifest = root / "Package.json"
+        manifest.write_text('{"name":')
+        diagnostics = []
+        for workers, flags in ((1, ["--nocache"]), (1, []), (4, []), (5, []), (8, [])):
+            env["SILEX_COMPILATION_WORKERS"] = str(workers)
+            result = subprocess.run(cmd + flags, capture_output=True, env=env)
+            assert result.returncode > 0 and result.stderr, result
+            diagnostics.append(result.stderr)
+        assert len(set(diagnostics)) == 1, diagnostics
+        manifest.unlink()
+        assert edited == build(3, "hit_before_frontend", b"75")
+        assert edited == build(2, "hit_before_frontend", b"75")
+        assert edited == build(8, "hit_before_frontend", b"75")
         source.write_text(source.read_text() + "\n")
         for line, package in enumerate(("P02", "P10"), start=1):
             (root / package / "Module" / "@Part1.sx").write_text("\n" * line + "contribute {\n")
         errors = []
-        for workers in (1, 4):
+        for workers in (1, 4, 8):
             env["SILEX_COMPILATION_WORKERS"] = str(workers)
             result = subprocess.run(cmd, capture_output=True, env=env)
             assert result.returncode > 0 and b":2:12:" in result.stderr and b"contribute" in result.stderr, result
             errors.append(result.stderr)
-        assert errors[0] == errors[1]
+        assert len(set(errors)) == 1
         print("parallel discovery preserves linked roots and catalog diagnostics", flush=True)
 
 

@@ -162,9 +162,11 @@ bounded by the host CPU count, for independent Release optimization and ARM64
 function lowering. Compiler identity and large executable input sets can
 use up to four readers even for a small reachable program. Cache input sets
 below 256 files use one reader. With four workers, speculative cache reads
-reserve two workers for the frontend. Module discovery can scan independent
+reserve two workers for the frontend. On hosts with spare cores, the combined
+budget for speculative reads and discovery can reach six, split three and
+three. The function passes keep their separate four-worker limit. Module discovery can scan independent
 roots in parallel from eight roots onward. Catalog reads can run in parallel
-from sixteen eligible files onward. The compiler consumes both sets of results
+from sixteen unread eligible files onward. The compiler consumes both sets of results
 in graph or provider order, including errors. Parsing and merging remain
 sequential. The trace worker count describes function passes.
 The trace metric `discovery_reused` indicates that a cache lookup supplied
@@ -176,7 +178,12 @@ sequential barriers. The private
 bounded to this policy. It is not a supported command-line setting or a public
 configuration contract.
 
-Frontend subphases cover package resolution, module discovery and loading,
+On cached builds with at least five available workers, package resolution
+can overlap compiler fingerprinting at startup. When it succeeds the trace
+includes that interval in total time and records package resolution separately
+from the frontend and cache validation spans. Avoid summing nested spans.
+
+Frontend subphases otherwise cover package resolution, module discovery and loading,
 composition, specialization, interface construction, and semantic analysis.
 Semantic measurements further separate materialization, preparation,
 validation, source functions, generated constructors and methods, resource

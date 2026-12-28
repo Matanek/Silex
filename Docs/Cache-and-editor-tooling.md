@@ -24,6 +24,13 @@ read in four fixed ranges, including any final partial range. Its identity
 is the same for every worker count. The changed private format invalidates
 older generations.
 
+With at least five available workers, cached native and LLVM builds can
+resolve packages while four readers fingerprint the compiler. The CLI joins
+the readers before cache maintenance and lookup. Failed speculative resolution
+leaves diagnostics to the ordinary compilation path. The current graph can
+prioritize reads of fragments in portable package roots. Every indexed source
+still contributes its digest, including late reads and nested fragments.
+
 When an executable lookup resolves the package graph and module index,
 the frontend can reuse these live results on a miss in the same invocation.
 The executable key includes a structural fingerprint of the ordered graph

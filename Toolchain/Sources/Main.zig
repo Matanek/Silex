@@ -56,6 +56,7 @@ const ShaderAssets = @import("ShaderAssets.zig");
 const SelfUpdate = @import("SelfUpdate.zig");
 
 const Io = std.Io;
+const Workers = @import("Workers.zig");
 
 const usage =
     \\Usage: silex run [source.sx|directory] [--backend <native|llvm>] [-d|--debug|-r|--release] [-n|--nocache] [--emit-ir]
@@ -1450,7 +1451,7 @@ fn runSource(init: std.process.Init, allocator: std.mem.Allocator, args: []const
         std.debug.print("silex: 'run' requires a recognized host target\n", .{});
         return 1;
     };
-    if (options.cache) CompilationCache.maintain(allocator, init.io, compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold));
+    const startup = prepareCompilation(init, allocator, options.cache, source_path, target);
     var resolved_options = options;
     resolved_options.source_path = source_path;
     const output_path = try runArtifactPath(allocator, resolved_options, target);
@@ -1463,8 +1464,8 @@ fn runSource(init: std.process.Init, allocator: std.mem.Allocator, args: []const
         .backend = options.backend,
     };
     const status = switch (options.backend) {
-        .native => try compileNativeOptions(init, allocator, compile_options, options.emit_ir, .run),
-        .llvm => try compileLlvmOptions(init, allocator, compile_options, options.emit_ir, .run),
+        .native => try compileNativeOptions(init, allocator, compile_options, options.emit_ir, .run, startup),
+        .llvm => try compileLlvmOptions(init, allocator, compile_options, options.emit_ir, .run, startup),
     };
     if (status != 0) return status;
     var progress = CliProgress.Build.init(init.io);
@@ -1564,10 +1565,10 @@ fn compileSource(init: std.process.Init, allocator: std.mem.Allocator, args: []c
             return 1;
         },
     };
-    if (options.cache) CompilationCache.maintain(allocator, init.io, compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold));
+    const startup = prepareCompilation(init, allocator, options.cache, options.source_path, options.target orelse TargetModule.Target.host());
     return switch (options.backend) {
-        .native => compileNativeOptions(init, allocator, options, false, .compile),
-        .llvm => compileLlvmOptions(init, allocator, options, false, .compile),
+        .native => compileNativeOptions(init, allocator, options, false, .compile, startup),
+        .llvm => compileLlvmOptions(init, allocator, options, false, .compile, startup),
     };
 }
 
@@ -1615,6 +1616,44 @@ fn publishFrontend(
     if (state) |payload| CompilationCache.storeBackendState(allocator, io, source_path, target_name, backend, payload);
 }
 
+const CompilationStartup = struct {
+    graph: ?Packages.Graph = null,
+    started: ?Io.Timestamp = null,
+    resolution_ns: u64 = 0,
+
+    fn pendingSources(self: CompilationStartup, trace: *CompilationTrace.Reporter) CompilationCache.PendingSources {
+        if (self.started) |started| {
+            trace.started = started;
+            trace.record(.package_resolution, self.resolution_ns);
+        }
+        return .{ .resolved_graph = self.graph };
+    }
+};
+
+fn prepareCompilation(init: std.process.Init, allocator: std.mem.Allocator, cache: bool, source_path: []const u8, target: ?TargetModule.Target) CompilationStartup {
+    if (!cache) return .{};
+    const budget = inputBudget(init.environ_map);
+    defer CompilationCache.maintain(allocator, init.io, @min(budget, Workers.max_count));
+    // Keep at least one lane for the resolver. It reads only project and
+    // package inputs, never the generated cache or the compiler identity.
+    if (budget <= Workers.max_count or target == null or !std.mem.endsWith(u8, source_path, ".sx")) return .{};
+    const started = Io.Clock.awake.now(init.io);
+    const thread = std.Thread.spawn(.{ .stack_size = Workers.stack_bytes }, CompilationCache.precomputeIdentity, .{ init.io, Workers.max_count }) catch return .{};
+    defer thread.join();
+    // A speculative failure leaves diagnostics to the regular frontend.
+    const packages_root = globalPackagesRoot(allocator, init.environ_map) catch return .{};
+    const graph = resolveCompilationGraph(init, allocator, source_path, target.?, packages_root) orelse return .{};
+    return .{ .graph = graph, .started = started, .resolution_ns = @intCast(@max(0, started.durationTo(Io.Clock.awake.now(init.io)).toNanoseconds())) };
+}
+
+fn resolveCompilationGraph(init: std.process.Init, allocator: std.mem.Allocator, source_path: []const u8, target: TargetModule.Target, packages_root: ?[]const u8) ?Packages.Graph {
+    var resolver = Packages.Resolver.initForTarget(allocator, init.io, packages_root, target);
+    if (init.environ_map.get("SILEX_USER_PACKAGE_ALLOWLIST")) |allowlist| resolver.restrictUserPackages(allowlist);
+    resolver.enableDevelopmentDependencies();
+    const source_root = ProjectPaths.findRoot(allocator, init.io, source_path) catch return null;
+    return resolver.resolve(source_root) catch null;
+}
+
 fn validatedBackendState(
     init: std.process.Init,
     allocator: std.mem.Allocator,
@@ -1627,17 +1666,13 @@ fn validatedBackendState(
     // A changed source rules out an exact hit. Its previous sibling paths
     // are a read-ahead hint while the frontend resolves the current graph.
     for (state.observations) |observation| if (!observation.unchanged(init.io)) {
-        pending.start(allocator, init.io, state.files, compilationWorkerCount(init.environ_map, state.files.len));
+        pending.start(allocator, init.io, state.files, inputBudget(init.environ_map));
         return null;
     };
     // Source bytes alone cannot detect a package being relinked, installed,
     // removed or excluded by the package-discovery configuration.
     const packages_root = globalPackagesRoot(allocator, init.environ_map) catch return null;
-    var resolver = Packages.Resolver.initForTarget(allocator, init.io, packages_root, target);
-    if (init.environ_map.get("SILEX_USER_PACKAGE_ALLOWLIST")) |allowlist| resolver.restrictUserPackages(allowlist);
-    resolver.enableDevelopmentDependencies();
-    const source_root = ProjectPaths.findRoot(allocator, init.io, options.source_path) catch return null;
-    const graph = resolver.resolve(source_root) catch return null;
+    const graph = pending.resolved_graph orelse resolveCompilationGraph(init, allocator, options.source_path, target, packages_root) orelse return null;
     var compiler = Project.Compiler.initWithPackagesAndCache(allocator, init.io, packages_root, false);
     compiler.target = target;
     compiler.packages = graph;
@@ -1658,6 +1693,7 @@ fn compileLlvmOptions(
     options: Cli.CompileOptions,
     emit_ir: bool,
     command: CompilationTrace.Command,
+    startup: CompilationStartup,
 ) !u8 {
     const target = options.target orelse TargetModule.Target.host() orelse {
         std.debug.print("silex: 'compile --backend llvm' requires a recognized host target\n", .{});
@@ -1702,7 +1738,7 @@ fn compileLlvmOptions(
         "llvm:{s}:{s}:{s}:{s}:{s}:{s}:{s}:{s}",
         .{ build_options.version, LlvmBackend.version, tools.opt, tools.llc, tools.cpu, target.name(), @tagName(options.mode), options.source_path },
     );
-    var pending: CompilationCache.PendingSources = .{};
+    var pending = startup.pendingSources(&trace);
     defer pending.join();
     const executable_kind = target.executableKind();
     if (options.cache and !emit_ir) {
@@ -1738,7 +1774,7 @@ fn compileLlvmOptions(
         options.cache,
     );
     configureUserPackageDiscovery(&compiler, init.environ_map);
-    compiler.discovery_workers -|= pending.readers;
+    if (pending.readers != 0) compiler.discovery_workers = @min(Workers.max_count, inputBudget(init.environ_map) -| pending.readers);
     compiler.target = target;
     if (trace.enabled()) compiler.trace = &trace;
     try configureShaderCompiler(&compiler, allocator, init.environ_map);
@@ -1914,6 +1950,7 @@ fn compileNativeOptions(
     options: Cli.CompileOptions,
     emit_ir: bool,
     command: CompilationTrace.Command,
+    startup: CompilationStartup,
 ) !u8 {
     const target = options.target orelse TargetModule.Target.host() orelse {
         std.debug.print("silex: 'compile' requires --target on this host\n", .{});
@@ -1939,7 +1976,7 @@ fn compileNativeOptions(
     var progress = CliProgress.Build.init(init.io);
     defer progress.finish();
     progress.source(.analyze, options.source_path);
-    var pending: CompilationCache.PendingSources = .{};
+    var pending = startup.pendingSources(&trace);
     defer pending.join();
     const executable_kind = target.executableKind();
     const native_variant = try std.fmt.allocPrint(
@@ -2000,7 +2037,7 @@ fn compileNativeOptions(
             options.cache,
         );
         configureUserPackageDiscovery(&compiler, init.environ_map);
-        compiler.discovery_workers -|= pending.readers;
+        if (pending.readers != 0) compiler.discovery_workers = @min(Workers.max_count, inputBudget(init.environ_map) -| pending.readers);
         compiler.target = target;
         if (trace.enabled()) compiler.trace = &trace;
         try configureShaderCompiler(&compiler, allocator, init.environ_map);
@@ -2971,12 +3008,23 @@ fn lowerModeForTarget(mode: Cli.Mode, target: TargetModule.Target) Lower.Mode {
     return .debug;
 }
 
-fn compilationWorkerCount(environment: *const std.process.Environ.Map, function_count: usize) u16 {
-    const requested = if (environment.get("SILEX_COMPILATION_WORKERS")) |value|
+fn requestedWorkers(environment: *const std.process.Environ.Map) ?u16 {
+    return if (environment.get("SILEX_COMPILATION_WORKERS")) |value|
         std.fmt.parseInt(u16, value, 10) catch null
     else
         null;
-    return Lower.selectedWorkerCount(function_count, requested);
+}
+
+fn inputBudget(environment: *const std.process.Environ.Map) u16 {
+    const available = std.Thread.getCpuCount() catch return 1;
+    // Beyond three readers and three scanners, extra concurrent filesystem
+    // calls can slow down discovery even when CPU cores are available.
+    const limit = 6;
+    return @intCast(@max(1, @min(available, requestedWorkers(environment) orelse limit, limit)));
+}
+
+fn compilationWorkerCount(environment: *const std.process.Environ.Map, function_count: usize) u16 {
+    return Lower.selectedWorkerCount(function_count, requestedWorkers(environment));
 }
 
 fn configureUserPackageDiscovery(

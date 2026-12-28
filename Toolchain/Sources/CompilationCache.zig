@@ -290,6 +290,12 @@ fn executableIdentity(io: Io, file: Io.File, workers: u16) !Digest {
     return identity;
 }
 
+// The CLI joins this worker before maintenance or any access to a cache
+// key. On failure maintain retries synchronously with its normal fallback.
+pub fn precomputeIdentity(io: Io, workers: u16) void {
+    _ = ensureCompilerIdentity(io, workers) catch return;
+}
+
 fn ensureCompilerIdentity(io: Io, workers: u16) !Digest {
     if (active_compiler_identity) |identity| return identity;
     const executable = try std.process.openExecutable(io, .{});
@@ -509,6 +515,7 @@ fn fileDigest(io: Io, path: []const u8, limit: u64) !Digest {
 // A reader publishes a complete, immutable fragment only after copying it.
 // The frontend never waits for a slot. Large or late inputs use normal I/O.
 const Fragment = struct {
+    priority: bool = false,
     ready: std.atomic.Value(bool) = .init(false),
     source: []const u8 = &.{},
 };
@@ -571,7 +578,7 @@ const FileBatch = struct {
 
     fn scan(self: *FileBatch, first: bool) !void {
         for (self.paths, self.digests, 0..) |path, *digest, i| {
-            if (self.fragments.len != 0 and Modules.isFragmentFile(std.fs.path.basename(path)) != first) continue;
+            if (self.fragments.len != 0 and self.fragments[i].priority != first) continue;
             digest.* = try readDigest(self.io, path, self.limit, if (first) .{ .fragment = &self.fragments[i], .remaining = &self.remaining } else null);
         }
     }
@@ -595,11 +602,25 @@ fn readFiles(io: Io, paths: []const []const u8, digests: []Digest, count: u16, l
     for (batches[0..count]) |batch| if (batch.failure) |err| return err;
 }
 
+// Reserve half of a wide input budget for the frontend. Neither group
+// exceeds the ordinary worker limit, even on a larger machine.
+fn speculativeReaders(budget: u16) u16 {
+    if (budget < 2) return 0;
+    return @min(Workers.max_count, (budget / 2) + (budget % 2));
+}
+
+test "speculative readers share the input budget with discovery" {
+    for ([_]u16{ 0, 0, 1, 2, 2, 3, 3, 4, 4, 4 }, 0..) |expected, budget| {
+        try std.testing.expectEqual(expected, speculativeReaders(@intCast(budget)));
+    }
+}
+
 // Only the CLI owns this job. The previous index predicts work, never
 // validity. All slices outlive the thread, including on frontend errors.
 pub const PendingSources = struct {
     thread: ?std.Thread = null,
     readers: u16 = 0,
+    resolved_graph: ?Packages.Graph = null,
     discovery: ?Discovery = null,
     discovery_digest: ?Digest = null,
     paths: []const []const u8 = &.{},
@@ -618,10 +639,27 @@ pub const PendingSources = struct {
         self.paths = paths;
         self.digests = arena.alloc(Digest, paths.len) catch return;
         self.fragments = arena.alloc(Fragment, paths.len) catch return;
-        @memset(self.fragments, .{});
+        // Only fragments directly under portable package roots can feed
+        // catalog discovery. This hint changes read order, never membership.
+        var roots: std.StringHashMapUnmanaged(void) = .empty;
+        defer roots.deinit(arena);
+        if (self.resolved_graph) |graph| {
+            for (graph.packages) |package| {
+                if (package.name == null) continue;
+                for (package.module_roots) |root| {
+                    if (root.origin == .portable) roots.put(arena, root.path, {}) catch {
+                        self.fragments = &.{};
+                        return;
+                    };
+                }
+            }
+        }
+        for (paths, self.fragments) |path, *fragment| {
+            fragment.* = .{ .priority = Modules.isFragmentFile(std.fs.path.basename(path)) and
+                (self.resolved_graph == null or roots.contains(std.fs.path.dirname(path) orelse ".")) };
+        }
         self.storage = arena.alloc(u8, 2 * 1024 * 1024) catch return;
-        // Leave two lanes for independent module roots on four-way builds.
-        const readers = if (count == 4) 2 else count - 1;
+        const readers = speculativeReaders(workers);
         self.thread = std.Thread.spawn(.{ .stack_size = Workers.stack_bytes }, run, .{ self, io, readers }) catch return;
         self.readers = readers;
     }

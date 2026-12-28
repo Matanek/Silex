@@ -192,9 +192,12 @@ pub const Compiler = struct {
         }
 
         const current = if (pending) |job| job.discovery else null;
+        const resolved = if (pending) |job| job.resolved_graph else null;
         if (current) |discovery| {
             self.packages = discovery.graph;
             if (self.trace) |trace| trace.metrics.discovery_reused = true;
+        } else if (resolved) |graph| {
+            self.packages = graph;
         } else {
             var span = self.traceSpan(.package_resolution);
             defer span.finish();
