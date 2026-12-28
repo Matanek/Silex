@@ -312,6 +312,7 @@ pub fn allocateWithExternals(allocator: Allocator, function: Machine.Function, e
         lane_forced,
         has_calls,
     );
+    FloatPairs.coalesceSnapshots(function, float_lane_residences);
     var cursor_probe = function;
     cursor_probe.float_lane_slots = float_lane_residences;
     const reserve_cursor_end = !has_calls and (try LoopCursor.find(allocator, cursor_probe)) != null;
@@ -1994,6 +1995,7 @@ test "paired snapshots stay resident when their first lane feeds a deferred pair
     defer std.testing.allocator.free(result.float_lane_residences);
 
     for (4..8) |slot| try std.testing.expect(result.float_lane_residences[slot] != null);
+    try std.testing.expectEqual(result.float_lane_residences[0].?.register, result.float_lane_residences[4].?.register);
     try std.testing.expectEqual(
         result.float_lane_residences[4].?.register,
         result.float_lane_residences[5].?.register,

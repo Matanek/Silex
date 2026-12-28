@@ -53,6 +53,34 @@ forced-lane machine test checks both lanes and neighbouring values, with native
 execution on the macOS ARM64 host and structural emission checks for all three
 system routes.
 
+## Reuse ARM64 SIMD operands
+
+In Release, ARM64 can keep a copied pair of float32 values in its source
+register when one packed operation consumes both copies in lane order.
+The encoder delays arithmetic until the second lane. The allocator checks
+the entire interval through that instruction for other writes to the physical
+register and for alternate control-flow entries. It assigns scalar registers
+afterwards so that they respect the shared lifetime.
+
+On 2026-12-28, the two register moves before the packed subtraction in
+Boids2D disappeared. On an Apple M3 Pro running macOS 26.6.2, this raised
+mean throughput by 18.3% in a paired comparison. Linux and Windows ARM64
+share this allocator and passed cross-compilation of the native portability
+fixture. The timing applies only to this Mac and workload.
+
+| Native Release | Mean FPS | Population standard deviation | Measured FPS in run order |
+| --- | ---: | ---: | --- |
+| A, Silex `66cb683` | 79.650 | 0.367 | 79.298, 80.438, 79.634, 79.506, 79.466, 79.558 |
+| B, same revision with SIMD operand reuse | 94.219 | 0.597 | 94.514, 95.086, 94.754, 93.841, 93.552, 93.565 |
+
+To reproduce, build each compiler with Zig 0.16.0 in ReleaseFast mode.
+From the workspace root, use each compiler to compile
+`Silex-Benchmarks/Sources/Boids2D/Silex.sx` at benchmark revision `78d4fea`
+with `--backend native --release`. Run each executable once to warm up,
+then run `ABBA BAAB ABBA` with the defaults of 4,000 boids and 480 frames.
+All 14 runs reported identical initial and step-four state witnesses and
+immediate presentation at 1920 × 1280 pixels.
+
 ## Recognize targets
 
 Package composition recognizes `macos-arm64`, `macos-x64`, `linux-arm64`,

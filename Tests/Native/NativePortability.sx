@@ -135,6 +135,27 @@ func paired_float_checksum(left:NativeFloatPair, right:NativeFloatPair) float {
     return scaled_x + scaled_y
 }
 
+func paired_deltas(origin:NativeFloatPair, points:NativeFloatPair[]) NativeFloatPair {
+    var total_x = 0.0
+    var total_y = 0.0
+    for point in points {
+        let dx = point.x - origin.x
+        let dy = point.y - origin.y
+        total_x += dx * dx
+        total_y += dy * dy
+    }
+    return NativeFloatPair(x:total_x, y:total_y)
+}
+
+func verify_paired_deltas() {
+    let totals = paired_deltas(NativeFloatPair(x:3.0, y:-2.0), [
+        NativeFloatPair(x:1.0, y:3.0),
+        NativeFloatPair(x:7.0, y:-3.0)
+    ])
+    assert(totals.x == 20.0)
+    assert(totals.y == 26.0)
+}
+
 func verify_float_formatting() {
     assert("size=$(12.0)" == "size=12.0")
     assert("values: $(1.5), $(-0.0)" == "values: 1.5, -0.0")
@@ -490,6 +511,7 @@ test "execute direct indirect and dynamic calls beyond native registers" {
 }
 
 test "preserve paired float32 arithmetic on native" {
+    verify_paired_deltas()
     assert(paired_float_checksum(
         NativeFloatPair(x:1.0, y:2.0),
         NativeFloatPair(x:3.0, y:4.0)
@@ -744,6 +766,7 @@ func main() {
     assert(dynamic_total() == 42)
     assert(dynamic_class_total() == 42)
     verify_dynamic_mutation()
+    verify_paired_deltas()
     assert(paired_float_checksum(
         NativeFloatPair(x:1.0, y:2.0),
         NativeFloatPair(x:3.0, y:4.0)
