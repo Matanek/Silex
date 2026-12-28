@@ -6,19 +6,23 @@ française, puis sa traduction anglaise dans `CHANGELOG.md`. Les changements en
 cours sont consignés sous `## [Unreleased]`, puis regroupés lors de la release.
 Cet historique éditorial commence à la version 0.44.1.
 
-## [Unreleased]
+## [0.49.1] - 2026-12-28
 
-- Après un échec du cache, le compilateur peut réutiliser les empreintes des fichiers vérifiés pendant la même invocation. Sur les hôtes ARM64 équipés des instructions SHA-2, il accélère aussi le calcul de ces empreintes. Le nouveau format de cache nécessite une première reconstruction.
-- Sur les machines disposant d’au moins cinq cœurs, les compilations avec cache peuvent résoudre les paquets pendant la lecture du compilateur. Les lectures anticipées privilégient les fragments des catalogues sans réduire les vérifications.
-- Après un échec du cache, le compilateur réutilise le graphe des paquets et des modules vérifié pendant la même invocation. Il partage certaines lectures de catalogues et intègre le graphe dans la clé de l’exécutable, même lorsque les fichiers actifs restent identiques. Une édition qui conserve la même liste de dépendances évite de réécrire cette liste dans le cache.
-- Le compilateur évite des vérifications redondantes lorsque les répertoires de variantes sont absents. Il parcourt les racines de modules et lit les sources des catalogues en parallèle sur les grands projets, tout en conservant l’ordre des diagnostics.
-- Après une édition, le compilateur détecte plus tôt les sources modifiées et lit en parallèle les grands ensembles de fichiers. Il vérifie toujours chaque fichier indexé avant de réutiliser un exécutable. Le nouveau format de cache exige une première reconstruction.
-- Lors de la découverte des catalogues, le compilateur évite l’analyse lexicale des sources qui ne peuvent pas contenir le mot-clé `contribute`.
-- En Release sur ARM64, le compilateur peut regrouper les cycles complets d’additions entières sur un champ privé quand il prouve que chaque résultat intermédiaire reste représentable.
-- Sur ARM64, les vérifications arithmétiques et les retours d’erreur peuvent sauter directement vers un gestionnaire proche. Le compilateur conserve le saut long pour les gestionnaires hors de portée.
-- En Release sur ARM64, le compilateur réutilise les registres SIMD pour les paires de flottants copiées puis consommées par une seule opération lorsque les deux valeurs restent disponibles. [Mesures sur macOS ARM64](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
-- Pour calculer une clé de cache native ou LLVM, le compilateur lit une seule fois chaque manifeste de package partagé et conserve l’ordre des données hachées.
-- `silex publish` libère la mémoire de compilation après chaque fichier source. La préparation des gros packages conserve uniquement les chemins des ressources nécessaires à la publication.
+### Pourquoi mettre à jour ?
+
+Le compilateur partage davantage de travail entre la validation du cache et l’analyse des sources. Le backend natif ARM64 évite aussi des copies de registres et des branchements inutiles dans certaines boucles.
+
+### Changements
+
+- Les backends natif et LLVM réutilisent le graphe des packages, les lectures de catalogues et les empreintes vérifiées pendant la même invocation. La clé de l’exécutable tient compte du graphe complet, y compris des modules non chargés. Chaque manifeste ancêtre partagé est lu une seule fois par clé. Une liste de dépendances inchangée ne nécessite plus de réécriture.
+- Le compilateur détecte plus tôt les sources modifiées, évite des vérifications de variantes absentes et réserve l’analyse lexicale des catalogues aux sources susceptibles de contenir `contribute`. Sur les grands projets, il parallélise la découverte des modules et la lecture des entrées en conservant l’ordre des diagnostics.
+- À partir de cinq cœurs disponibles, la résolution des packages peut se faire pendant la lecture du compilateur. Les compilateurs construits pour un hôte ARM64 avec les instructions SHA-2 les utilisent pour calculer les empreintes des fichiers.
+- Sur ARM64, les vérifications arithmétiques et les retours d’erreur peuvent sauter directement vers les gestionnaires proches. En Release, le compilateur peut réutiliser les registres SIMD de paires de flottants à usage unique et regrouper les cycles d’additions entières sur un champ privé quand chaque résultat intermédiaire est prouvé sûr. [Mesures et protocole sur macOS ARM64](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
+- `silex publish` libère la mémoire de compilation après chaque fichier source et conserve uniquement les chemins de ressources nécessaires à la préparation du package.
+
+### Impact et migration
+
+Aucune modification des sources n’est nécessaire. Le nouveau format de cache exige une première reconstruction. Le compilateur vérifie toujours le contenu de tous les fichiers indexés avant de réutiliser un exécutable. Les gains dépendent de la charge et de la machine.
 
 ## [0.49.0] - 2026-12-27
 

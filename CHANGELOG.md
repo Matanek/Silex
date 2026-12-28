@@ -6,19 +6,23 @@ required changes. Each release candidate adds its French entry first in
 is recorded under `## [Unreleased]` and consolidated when preparing a release.
 This editorial history starts with version 0.44.1.
 
-## [Unreleased]
+## [0.49.1] - 2026-12-28
 
-- After a cache miss, the compiler can reuse file digests verified during the same invocation. ARM64 hosts with SHA-2 instructions also accelerate these checks. The new cache format requires one initial rebuild.
-- On hosts with at least five CPU cores, cached builds can resolve packages while reading the compiler executable. Read-ahead prioritizes catalog fragments while retaining all input checks.
-- After a cache miss, the compiler reuses the package and module graph verified in the same invocation. It shares eligible catalog reads and includes the graph in the executable key even when active files are unchanged. An edit that preserves the dependency list no longer rewrites that list in the cache.
-- The compiler skips redundant checks when package variant directories are absent. It scans module roots and reads catalog sources in parallel on large projects while preserving diagnostic order.
-- Incremental builds detect edited sources earlier and read large sets of cache inputs in parallel. The compiler still checks every indexed file before reusing an executable. The new cache format requires one initial rebuild.
-- During catalog discovery, the compiler skips lexical analysis of sources that cannot contain the `contribute` keyword.
-- ARM64 Release builds can combine complete cycles of checked integer additions to a private object field when every intermediate result is proven safe.
-- On ARM64, arithmetic checks and error returns can branch directly to nearby handlers. The compiler retains long branches for handlers outside conditional branch range.
-- In ARM64 Release builds, the compiler reuses SIMD registers for copied floating-point pairs consumed by a single operation when both values remain available. [macOS ARM64 measurements](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
-- Native and LLVM cache keys read each shared ancestor package manifest once per key while preserving the original hash input order.
-- `silex publish` releases compilation memory after each source file. When preparing large packages, it retains only the resource paths needed for publication.
+### Why upgrade?
+
+The compiler shares more work between cache validation and source analysis. The native ARM64 backend also avoids redundant register copies and branches in some loops.
+
+### Changes
+
+- The native and LLVM backends reuse the package graph, catalog reads and file digests verified during the same invocation. The executable key covers the entire graph, including unloaded modules. The compiler reads each shared ancestor manifest once per key and skips rewriting unchanged dependency lists.
+- The compiler detects edited sources earlier, skips redundant checks for absent package variants and limits catalog lexing to sources that could contain `contribute`. On large projects it discovers modules and reads inputs in parallel while preserving diagnostic order.
+- With at least five available cores, package resolution can overlap reading the compiler executable. Compilers built for ARM64 hosts with SHA-2 instructions use them to compute file digests.
+- On ARM64, arithmetic checks and error returns can branch directly to nearby handlers. In Release, the compiler can reuse SIMD registers for single-use floating-point pairs and combine cycles of integer additions to a private field when every intermediate result is proven safe. [macOS ARM64 measurements and protocol](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
+- `silex publish` releases compilation memory after each source file and retains only the resource paths needed to prepare the package.
+
+### Impact and migration
+
+No source changes are necessary. The new cache format requires one initial rebuild. The compiler still verifies the contents of every indexed file before reusing an executable. Gains depend on the workload and host.
 
 ## [0.49.0] - 2026-12-27
 
