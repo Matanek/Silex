@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- In ARM64 Release builds, the compiler reuses SIMD registers for copied floating-point pairs consumed by a single operation when both values remain available. [macOS ARM64 measurements](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
 - `silex publish` releases compilation memory after each source file. When preparing large packages, it retains only the resource paths needed for publication.
 
 ## [0.49.0] - 2026-12-27

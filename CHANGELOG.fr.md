@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- En Release sur ARM64, le compilateur réutilise les registres SIMD pour les paires de flottants copiées puis consommées par une seule opération lorsque les deux valeurs restent disponibles. [Mesures sur macOS ARM64](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
 - `silex publish` libère la mémoire de compilation après chaque fichier source. La préparation des gros packages conserve uniquement les chemins des ressources nécessaires à la publication.
 
 ## [0.49.0] - 2026-12-27

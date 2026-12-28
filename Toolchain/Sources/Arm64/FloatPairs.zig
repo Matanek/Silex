@@ -1201,3 +1201,119 @@ test "Debug register placement rejects a transfer paired with arithmetic" {
     pruneEarlyUses(&instructions, &partners, &recurrences);
     try std.testing.expectEqualSlices(?Machine.Slot, &.{ null, null, null, null, 5, 4 }, &partners);
 }
+
+/// Only ARM64 consumes these colors. Run after pruning but before scalar
+/// coloring so that the scalar allocator sees the full shared lifetime.
+pub fn coalesceSnapshots(function: Machine.Function, lanes: []?Machine.FloatLaneResidence) void {
+    const instructions = function.instructions;
+    candidates: for (instructions, 0..) |instruction, start| {
+        if (instruction != .copy) continue;
+        const copy = instruction.copy;
+        const target = lanes[copy.result] orelse continue;
+        const source = lanes[copy.operand] orelse continue;
+        if (target.lane != 0 or source.lane != 0 or source.register == target.register) continue;
+        if (copy.result < function.parameter_count or target.partner < function.parameter_count) continue;
+        for (function.parameters) |parameter| {
+            if (ResidenceLiveness.spanContains(parameter, copy.result) or
+                ResidenceLiveness.spanContains(parameter, target.partner)) continue :candidates;
+        }
+        if (definingInstructionIndex(instructions, copy.result) != start) continue;
+        const next = definingInstructionIndex(instructions, target.partner) orelse continue;
+        if (next <= start or instructions[next] != .copy or instructions[next].copy.operand != source.partner) continue;
+        const first = singleBinaryUse(instructions, copy.result) orelse continue;
+        const last = singleBinaryUse(instructions, target.partner) orelse continue;
+        if (first <= start or last <= next or first >= last) continue;
+        const left = instructions[first].binary;
+        const right = instructions[last].binary;
+        const output = lanes[left.result] orelse continue;
+        if (output.lane != 0 or output.partner != right.result) continue;
+        if (left.type != .float32 or right.type != .float32 or left.operator != right.operator) continue;
+        if ((left.left == copy.result) != (right.left == target.partner) or
+            (left.right == copy.result) != (right.right == target.partner)) continue;
+
+        // Both the transfer and arithmetic are emitted at their followers.
+        // Never bypass another writer of the physical source register, even
+        // when its virtual slot differs. No calls or alternate entries.
+        for (instructions[start + 1 .. last], start + 1..) |between, index| {
+            if (index == first or index == next) continue;
+            if (between != .copy) break;
+            const written = lanes[between.copy.result] orelse break;
+            if (written.register == source.register) break;
+        } else {
+            if (hasInteriorEntry(instructions, start, last)) continue;
+            lanes[copy.result].?.register = source.register;
+            lanes[target.partner].?.register = source.register;
+        }
+    }
+}
+
+fn singleBinaryUse(instructions: []const Machine.Instruction, slot: Machine.Slot) ?usize {
+    var use: ?usize = null;
+    for (instructions, 0..) |instruction, index| {
+        if (!instructionUses(instruction, slot)) continue;
+        if (use != null or instruction != .binary) return null;
+        use = index;
+    }
+    return use;
+}
+
+fn hasInteriorEntry(instructions: []const Machine.Instruction, start: usize, last: usize) bool {
+    for (instructions) |instruction| switch (instruction) {
+        .jump => |target| if (target > start and target <= last) return true,
+        .branch => |branch| {
+            if (branch.then_instruction > start and branch.then_instruction <= last) return true;
+            if (branch.else_instruction > start and branch.else_instruction <= last) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+test "paired snapshots keep separate colors across clobbers, alternate entries and extra uses" {
+    const pair = Machine.FloatLaneResidence;
+    const original = [_]?pair{
+        .{ .register = 16, .lane = 0, .partner = 1 },
+        .{ .register = 16, .lane = 1, .partner = 0 },
+        .{ .register = 17, .lane = 0, .partner = 3 },
+        .{ .register = 17, .lane = 1, .partner = 2 },
+        .{ .register = 18, .lane = 0, .partner = 5 },
+        .{ .register = 18, .lane = 1, .partner = 4 },
+        .{ .register = 19, .lane = 0, .partner = 7 },
+        .{ .register = 19, .lane = 1, .partner = 6 },
+    };
+    var instructions = [_]Machine.Instruction{
+        .{ .copy = .{ .result = 2, .operand = 0 } },
+        .{ .copy = .{ .result = 3, .operand = 1 } },
+        .{ .binary = .{ .result = 4, .operator = .multiply, .left = 2, .right = 2, .type = .float32 } },
+        .{ .copy = .{ .result = 6, .operand = 7 } },
+        .{ .binary = .{ .result = 5, .operator = .multiply, .left = 3, .right = 3, .type = .float32 } },
+        .return_void,
+    };
+    const function = Machine.Function{
+        .name = "square",
+        .parameter_count = 2,
+        .return_type = .void,
+        .slot_count = original.len,
+        .frame_size = try Machine.frameSize(original.len),
+        .instructions = &instructions,
+    };
+    var lanes = original;
+    coalesceSnapshots(function, &lanes);
+    try std.testing.expectEqual(16, lanes[2].?.register);
+    try std.testing.expectEqual(16, lanes[3].?.register);
+
+    lanes = original;
+    lanes[6].?.register = 16;
+    lanes[7].?.register = 16;
+    coalesceSnapshots(function, &lanes);
+    try std.testing.expectEqual(17, lanes[2].?.register);
+
+    lanes = original;
+    instructions[5] = .{ .jump = 2 };
+    coalesceSnapshots(function, &lanes);
+    try std.testing.expectEqual(17, lanes[2].?.register);
+
+    instructions[5] = .{ .return_value = .{ .start = 3, .width = 1 } };
+    coalesceSnapshots(function, &lanes);
+    try std.testing.expectEqual(17, lanes[2].?.register);
+}
