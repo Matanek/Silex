@@ -5817,12 +5817,7 @@ fn appendFixup(
     }
 }
 
-fn patchLocal(words: []u32, fixup: LocalFixup, target: usize) Error!void {
-    return switch (fixup.width) {
-        .imm19 => patch19(words, fixup.at, target),
-        .imm26 => patch26(words, fixup.at, target),
-    };
-}
+const patchLocal = Fixups.patchLocal;
 
 fn patch19(words: []u32, at: usize, target: usize) Error!void {
     const delta: i64 = @as(i64, @intCast(target)) - @as(i64, @intCast(at));
@@ -6224,10 +6219,22 @@ test "omit status checks only for proven infallible direct callees" {
     while (offset + 2 * @sizeOf(u32) <= image.code.len) : (offset += @sizeOf(u32)) {
         const word = std.mem.readInt(u32, image.code[offset..][0..4], .little);
         const next = std.mem.readInt(u32, image.code[offset + 4 ..][0..4], .little);
-        status_checks += @intFromBool(word == (compareBranchZero(.x8) | (2 << 5)) and
-            next & 0xfc000000 == branch());
+        const long = word == (compareBranchZero(.x8) | (2 << 5)) and next & 0xfc000000 == branch();
+        const direct = word & ~@as(u32, 0x7ffff << 5) == compareBranchNonZero(.x8);
+        if (!long and !direct) continue;
+        try std.testing.expect(offset >= image.function_offsets[3]);
+        try std.testing.expect(direct);
+        try std.testing.expectEqual(@as(u32, 0xd503201f), next);
+        status_checks += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), status_checks);
+    if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+        const program = Machine.Program{ .functions = &functions };
+        const safe = try @import("Runner.zig").invoke(allocator, program, 2, &.{});
+        const checked = try @import("Runner.zig").invoke(allocator, program, 3, &.{});
+        try std.testing.expectEqual(Machine.Status.success, safe.status);
+        try std.testing.expectEqual(Machine.Status.integer_overflow, checked.status);
+    }
 }
 
 test "fully resident leaf function omits its frame" {

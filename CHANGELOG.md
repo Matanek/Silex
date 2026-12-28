@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- On ARM64, arithmetic checks and error returns can branch directly to nearby handlers. The compiler retains long branches for handlers outside conditional branch range.
 - In ARM64 Release builds, the compiler reuses SIMD registers for copied floating-point pairs consumed by a single operation when both values remain available. [macOS ARM64 measurements](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
 - Native and LLVM cache keys read each shared ancestor package manifest once per key while preserving the original hash input order.
 - `silex publish` releases compilation memory after each source file. When preparing large packages, it retains only the resource paths needed for publication.
