@@ -160,9 +160,13 @@ time, phase durations, and structural metrics. Native compilation selects one
 worker below 256 reachable functions. Larger programs use up to four workers,
 bounded by the host CPU count, for independent Release optimization and ARM64
 function lowering. Compiler identity and large executable input sets can
-use up to four readers even for a small reachable program. Input sets below
-256 files use one reader. A preliminary read during analysis reserves one
-worker for the frontend. The trace worker count describes function passes.
+use up to four readers even for a small reachable program. Cache input sets
+below 256 files use one reader. With four workers, speculative cache reads
+reserve two workers for the frontend. Module discovery can scan independent
+roots in parallel from eight roots onward. Catalog reads can run in parallel
+from sixteen eligible files onward. The compiler consumes both sets of results
+in graph or provider order, including errors. Parsing and merging remain
+sequential. The trace worker count describes function passes.
 Global transformations, cache publication, emission and linking remain
 sequential barriers. The private
 `SILEX_COMPILATION_WORKERS` benchmark variable can request a count, still

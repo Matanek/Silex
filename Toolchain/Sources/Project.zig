@@ -100,6 +100,8 @@ pub const Compiler = struct {
     io: Io,
     global_packages_root: ?[]const u8 = null,
     user_package_allowlist: ?[]const u8 = null,
+    // Parallel discovery requires thread-safe I/O and allocator (CLI arenas).
+    discovery_workers: u16 = 1,
     packages: Packages.Graph = undefined,
     index: Modules.Index = undefined,
     module_scope_roots: []const []const u8 = &.{},

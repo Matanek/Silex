@@ -1611,6 +1611,7 @@ fn validatedBackendState(
     var compiler = Project.Compiler.initWithPackagesAndCache(allocator, init.io, packages_root, false);
     compiler.target = target;
     compiler.packages = graph;
+    compiler.discovery_workers = compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold);
     const index = ProjectLookup.discoverProviders(&compiler, options.source_path) catch return null;
     const digest = CompilationCache.discoveryKey(allocator, graph, index) catch return null;
     if (!std.mem.eql(u8, &state.discovery, &digest)) return null;
@@ -1703,6 +1704,7 @@ fn compileLlvmOptions(
         options.cache,
     );
     configureUserPackageDiscovery(&compiler, init.environ_map);
+    compiler.discovery_workers -|= pending.readers;
     compiler.target = target;
     if (trace.enabled()) compiler.trace = &trace;
     try configureShaderCompiler(&compiler, allocator, init.environ_map);
@@ -1987,6 +1989,7 @@ fn compileNativeOptions(
             options.cache,
         );
         configureUserPackageDiscovery(&compiler, init.environ_map);
+        compiler.discovery_workers -|= pending.readers;
         compiler.target = target;
         if (trace.enabled()) compiler.trace = &trace;
         try configureShaderCompiler(&compiler, allocator, init.environ_map);
@@ -2985,6 +2988,7 @@ fn configureUserPackageDiscovery(
     compiler: *Project.Compiler,
     environment: *const std.process.Environ.Map,
 ) void {
+    compiler.discovery_workers = compilationWorkerCount(environment, Lower.parallel_function_threshold);
     if (environment.get("SILEX_USER_PACKAGE_ALLOWLIST")) |value|
         compiler.restrictUserPackages(value);
 }

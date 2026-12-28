@@ -123,23 +123,76 @@ test "keep a relative entry path below the current package root" {
     );
 }
 
-pub fn discoverProviders(self: anytype, input_path: []const u8) !Modules.Index {
-    var indexes: std.ArrayList(Modules.Index) = .empty;
-    const excluded_roots = try self.allocator.alloc([]const u8, self.packages.packages.len - 1);
-    for (self.packages.packages[1..], excluded_roots) |package, *root| root.* = package.root;
-    for (self.packages.packages, 0..) |package, owner| {
-        for (package.module_roots) |module_root| {
-            const discovered = if (owner == 0)
-                try Modules.discoverOwnedExcludingAs(self.allocator, self.io, module_root.path, package.name, owner, excluded_roots, module_root.origin)
-            else
-                try Modules.discoverOwnedAs(self.allocator, self.io, module_root.path, package.name, owner, module_root.origin);
-            try indexes.append(self.allocator, discovered);
+const Workers = @import("../Workers.zig");
+const Packages = @import("../Packages.zig");
+
+const Root = struct {
+    package: *const Packages.Package,
+    owner: usize,
+    root: Packages.ModuleRoot,
+    result: Modules.Error!Modules.Index = undefined,
+
+    fn scan(self: Root, allocator: std.mem.Allocator, io: std.Io, excluded: []const []const u8) Modules.Error!Modules.Index {
+        return Modules.discoverOwnedExcludingAs(allocator, io, self.root.path, self.package.name, self.owner, if (self.owner == 0) excluded else &.{}, self.root.origin);
+    }
+};
+
+const Scanner = struct {
+    io: std.Io,
+    roots: []Root,
+    excluded: []const []const u8,
+    cursor: *std.atomic.Value(usize),
+    arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+
+    fn run(self: *Scanner) void {
+        while (true) {
+            const i = self.cursor.fetchAdd(1, .monotonic);
+            if (i >= self.roots.len) return;
+            const root = &self.roots[i];
+            root.result = root.scan(self.arena.allocator(), self.io, self.excluded);
         }
     }
+};
+
+fn scanRoots(allocator: std.mem.Allocator, io: std.Io, packages: []const Packages.Package, workers: u16) ![]Modules.Index {
+    const excluded = try allocator.alloc([]const u8, packages.len - 1);
+    for (packages[1..], excluded) |package, *root| root.* = package.root;
+    var roots: std.ArrayList(Root) = .empty;
+    for (packages, 0..) |*package, owner| {
+        for (package.module_roots) |root| try roots.append(allocator, .{ .package = package, .owner = owner, .root = root });
+    }
+    const indexes = try allocator.alloc(Modules.Index, roots.items.len);
+    const count = @min(Workers.max_count, workers, roots.items.len / 4);
+    if (count < 2) {
+        for (roots.items, indexes) |root, *index| index.* = try root.scan(allocator, io, excluded);
+        return indexes;
+    }
+    var cursor = std.atomic.Value(usize).init(0);
+    var scanners: [Workers.max_count]Scanner = undefined;
+    for (scanners[0..count]) |*scanner| scanner.* = .{ .io = io, .roots = roots.items, .cursor = &cursor, .excluded = excluded };
+    defer for (scanners[0..count]) |*scanner| scanner.arena.deinit();
+    Workers.run(Scanner, scanners[0..count], Scanner.run);
+    // Consume errors in graph order. Only durable strings leave the private
+    // arenas, so the caller's allocator need not support concurrent use.
+    for (roots.items, indexes) |root, *index| {
+        const found = try root.result;
+        const providers = try allocator.dupe(Modules.Provider, found.providers);
+        for (providers) |*provider| {
+            provider.name = try allocator.dupe(u8, provider.name);
+            provider.path = try allocator.dupe(u8, provider.path);
+            provider.local_prefix = try allocator.dupe(u8, provider.local_prefix);
+        }
+        index.* = .{ .providers = providers };
+    }
+    return indexes;
+}
+
+pub fn discoverProviders(self: anytype, input_path: []const u8) !Modules.Index {
+    const indexes = try scanRoots(self.allocator, self.io, self.packages.packages, self.discovery_workers);
     const merges = try self.packages.moduleMerges(self.allocator);
-    const discovered = Modules.combineWithMerges(self.allocator, indexes.items, merges) catch |err| switch (err) {
+    const discovered = Modules.combineWithMerges(self.allocator, indexes, merges) catch |err| switch (err) {
         error.DuplicateModule => {
-            if (Modules.firstCollision(indexes.items, merges)) |collision| {
+            if (Modules.firstCollision(indexes, merges)) |collision| {
                 if (namespaceParent(self.packages, collision)) |relationship| {
                     const message = try std.fmt.allocPrint(
                         self.allocator,
@@ -208,4 +261,43 @@ fn namespaceParentOrdered(packages: anytype, parent_owner: usize, child_owner: u
     const separator = std.mem.lastIndexOfScalar(u8, child_name, '.') orelse return null;
     if (!std.mem.eql(u8, parent_name, child_name[0..separator])) return null;
     return .{ .parent = parent_name, .child = child_name };
+}
+
+test "parallel discovery retains provider ownership and reports the first failing root" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var roots: [16]Packages.ModuleRoot = undefined;
+    var packages: [16]Packages.Package = undefined;
+    for (&packages, &roots, 0..) |*package, *root, i| {
+        const name = try std.fmt.allocPrint(allocator, "P{d}", .{i});
+        try temporary.dir.createDirPath(io, name);
+        try temporary.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(allocator, &.{ name, "Item.sx" }), .data = "" });
+        const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &temporary.sub_path, name });
+        root.* = .{ .path = path, .origin = if (i % 2 == 0) .portable else .platform };
+        package.* = .{
+            .name = name,
+            .version = null,
+            .origin = if (i == 0) .project else .workspace_link,
+            .root = path,
+            .module_roots = roots[i..][0..1],
+            .inactive_modules = &.{},
+            .dependencies = &.{},
+        };
+    }
+    const serial = try scanRoots(allocator, io, &packages, 1);
+    const parallel = try scanRoots(allocator, io, &packages, 4);
+    try std.testing.expectEqualDeep(serial, parallel);
+    for (parallel, 0..) |index, owner| {
+        try std.testing.expectEqual(@as(usize, 1), index.providers.len);
+        try std.testing.expectEqual(owner, index.providers[0].owner);
+    }
+    try temporary.dir.writeFile(io, .{ .sub_path = "P2/bad-name.sx", .data = "" });
+    roots[8].path = try std.fs.path.join(allocator, &.{ roots[8].path, "missing" });
+    try std.testing.expectError(error.InvalidModulePath, scanRoots(allocator, io, &packages, 4));
+    std.mem.swap(Packages.ModuleRoot, &roots[2], &roots[8]);
+    try std.testing.expectError(error.FileNotFound, scanRoots(allocator, io, &packages, 4));
 }

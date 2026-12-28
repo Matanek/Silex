@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- The compiler skips redundant checks when package variant directories are absent. It scans module roots and reads catalog sources in parallel on large projects while preserving diagnostic order.
 - Incremental builds detect edited sources earlier and read large sets of cache inputs in parallel. The compiler still checks every indexed file before reusing an executable. The new cache format requires one initial rebuild.
 - During catalog discovery, the compiler skips lexical analysis of sources that cannot contain the `contribute` keyword.
 - ARM64 Release builds can combine complete cycles of checked integer additions to a private object field when every intermediate result is proven safe.

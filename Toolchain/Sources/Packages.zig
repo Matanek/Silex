@@ -1296,22 +1296,9 @@ pub const Resolver = struct {
             .path = try sourceRootPath(self.allocator, root, source_directory),
             .origin = .portable,
         });
-        const platform_root = try std.fs.path.join(self.allocator, &.{ root, "Platform", self.target.platform.directoryName() });
-        const platform = try sourceRootPath(self.allocator, platform_root, source_directory);
-        if (try exists(self.io, platform)) try active.append(self.allocator, .{ .path = platform, .origin = .platform });
-        const target_root = try std.fs.path.join(self.allocator, &.{ root, "Target", self.target.name() });
-        const selected = try sourceRootPath(self.allocator, target_root, source_directory);
-        if (try exists(self.io, selected)) try active.append(self.allocator, .{ .path = selected, .origin = .target });
-        return .{
-            .active = try active.toOwnedSlice(self.allocator),
-            .inactive = try self.inactiveModuleNames(root, source_directory),
-        };
-    }
-
-    fn inactiveModuleNames(self: *Resolver, root: []const u8, sources: []const u8) ![]const []const u8 {
         var names: std.ArrayList([]const u8) = .empty;
-        try self.appendInactiveRootModules(root, "Platform", self.target.platform.directoryName(), sources, &names);
-        try self.appendInactiveRootModules(root, "Target", self.target.name(), sources, &names);
+        try self.collectVariants(root, "Platform", self.target.platform.directoryName(), source_directory, .platform, &active, &names);
+        try self.collectVariants(root, "Target", self.target.name(), source_directory, .target, &active, &names);
         std.mem.sort([]const u8, names.items, {}, stringLessThan);
         var unique: std.ArrayList([]const u8) = .empty;
         for (names.items) |name| {
@@ -1319,21 +1306,31 @@ pub const Resolver = struct {
                 try unique.append(self.allocator, name);
             }
         }
-        return unique.toOwnedSlice(self.allocator);
+        return .{ .active = try active.toOwnedSlice(self.allocator), .inactive = try unique.toOwnedSlice(self.allocator) };
     }
 
-    fn appendInactiveRootModules(
+    fn collectVariants(
         self: *Resolver,
         root: []const u8,
         category: []const u8,
         selected: []const u8,
         sources: []const u8,
+        origin: Modules.Origin,
+        active: *std.ArrayList(ModuleRoot),
         names: *std.ArrayList([]const u8),
     ) !void {
         const category_path = try std.fs.path.join(self.allocator, &.{ root, category });
-        var directory = Io.Dir.cwd().openDir(self.io, category_path, .{ .iterate = true }) catch return;
-        defer directory.close(self.io);
-        var entries = directory.iterateAssumeFirstIteration();
+        // Only a missing parent proves there is no selected variant. Even
+        // without enumeration rights, probe the exact path as before.
+        var directory: ?Io.Dir = Io.Dir.cwd().openDir(self.io, category_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return,
+            else => null,
+        };
+        defer if (directory) |dir| dir.close(self.io);
+        const selected_root = try std.fs.path.join(self.allocator, &.{ category_path, selected });
+        const path = try sourceRootPath(self.allocator, selected_root, sources);
+        if (try exists(self.io, path)) try active.append(self.allocator, .{ .path = path, .origin = origin });
+        var entries = (directory orelse return).iterateAssumeFirstIteration();
         while (entries.next(self.io) catch null) |entry| {
             if (entry.kind != .directory or std.mem.eql(u8, entry.name, selected)) continue;
             const variant_root = try std.fs.path.join(self.allocator, &.{ category_path, entry.name });
@@ -3296,4 +3293,29 @@ test "reject incompatible graph constraints missing packages and legacy manifest
         "legacy package manifests are not supported; use Package.json",
         resolver.diagnostic.?,
     );
+}
+
+test "variant discovery observes additions removals and inactive modules on each resolution" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &temporary.sub_path });
+    var resolver = Resolver.initForTarget(allocator, io, null, .macos_arm64);
+    const before = try resolver.moduleRoots(root, "Sources");
+    try std.testing.expectEqual(@as(usize, 1), before.active.len);
+    try temporary.dir.createDirPath(io, "Platform/Linux/Sources");
+    try temporary.dir.createDirPath(io, "Target/macos-arm64/Sources");
+    try temporary.dir.writeFile(io, .{ .sub_path = "Platform/Linux/Sources/Other.sx", .data = "" });
+    const after = try resolver.moduleRoots(root, "Sources");
+    try std.testing.expectEqual(@as(usize, 2), after.active.len);
+    try std.testing.expectEqual(Modules.Origin.target, after.active[1].origin);
+    try std.testing.expectEqual(@as(usize, 1), after.inactive.len);
+    try std.testing.expectEqualStrings("Other", after.inactive[0]);
+    try temporary.dir.deleteDir(io, "Target/macos-arm64/Sources");
+    const removed = try resolver.moduleRoots(root, "Sources");
+    try std.testing.expectEqual(@as(usize, 1), removed.active.len);
+    try std.testing.expectEqualDeep(after.inactive, removed.inactive);
 }

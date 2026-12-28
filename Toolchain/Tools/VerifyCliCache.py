@@ -93,11 +93,59 @@ def verify_parallel_sources(compiler):
         print("parallel validation preserves indexed contents and dependency edits", flush=True)
 
 
+def verify_parallel_discovery(compiler):
+    """Resolve linked roots again after edits and keep diagnostics in graph order."""
+    with tempfile.TemporaryDirectory(prefix="silex-discovery-") as directory:
+        root = Path(directory)
+        links = root / ".silex" / "links"
+        links.mkdir(parents=True)
+        source = root / "Main.sx"
+        source.write_text("use P00.answer\nfunc main() { print(answer()) }\n")
+        for index in range(16):
+            name = f"P{index:02}"
+            package = root / name
+            module = package / "Module"
+            module.mkdir(parents=True)
+            (links / f"{name}.json").write_text(json.dumps({"path": str(package)}))
+            (package / "Package.json").write_text(json.dumps({"name": name, "version": "1.0.0"}))
+            for part in range(2):
+                (module / f"@Part{part}.sx").write_text("")
+        helper = root / "P00" / "Module" / "@Part0.sx"
+        trace, program = root / "trace.json", root / "program"
+        env = dict(os.environ, SILEX_COMPILATION_TRACE=str(trace),
+                   SILEX_USER_PACKAGE_ALLOWLIST="STD")
+        cmd = [str(compiler), "compile", str(source), "--release", "-o", str(program)]
+
+        def build(workers, state, expected):
+            env["SILEX_COMPILATION_WORKERS"] = str(workers)
+            subprocess.run(cmd, check=True, env=env)
+            report = json.loads(trace.read_text())
+            assert report["cache_result"] == state, report
+            assert subprocess.check_output([str(program)]).strip() == expected
+            return program.read_bytes()
+
+        helper.write_text("public func answer() int { return 73 }\n")
+        assert build(4, "miss", b"73") == build(1, "hit_before_frontend", b"73")
+        helper.write_text("public func answer() int { return 74 }\n")
+        assert build(1, "miss", b"74") == build(4, "hit_before_frontend", b"74")
+        for line, package in enumerate(("P02", "P10"), start=1):
+            (root / package / "Module" / "@Part1.sx").write_text("\n" * line + "contribute {\n")
+        errors = []
+        for workers in (1, 4):
+            env["SILEX_COMPILATION_WORKERS"] = str(workers)
+            result = subprocess.run(cmd, capture_output=True, env=env)
+            assert result.returncode > 0 and b":2:12:" in result.stderr and b"contribute" in result.stderr, result
+            errors.append(result.stderr)
+        assert errors[0] == errors[1]
+        print("parallel discovery preserves linked roots and catalog diagnostics", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     args = parser.parse_args()
     compiler = args.compiler.resolve(strict=True)
+    verify_parallel_discovery(compiler)
     verify_parallel_sources(compiler)
     verify_shared_functions(compiler)
     with tempfile.TemporaryDirectory(prefix="silex-cli-cache-") as directory:

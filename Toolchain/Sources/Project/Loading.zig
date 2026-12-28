@@ -110,14 +110,50 @@ fn scanPublicDeclaration(
     try declarations.append(allocator, .{ .name = declaration_name.lexeme, .kind = declaration_kind });
 }
 
+const CatalogInput = struct {
+    module: usize,
+    path: []const u8,
+    source: anyerror![]const u8 = undefined,
+};
+
+const CatalogReader = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    inputs: []CatalogInput,
+    cursor: *std.atomic.Value(usize),
+
+    fn run(self: *CatalogReader) void {
+        while (true) {
+            const i = self.cursor.fetchAdd(1, .monotonic);
+            if (i >= self.inputs.len) return;
+            const input = &self.inputs[i];
+            input.source = std.Io.Dir.cwd().readFileAlloc(self.io, input.path, self.allocator, .limited(1024 * 1024));
+        }
+    }
+};
+
 pub fn discoverCatalogContributions(self: anytype) !void {
-    var contributions: std.ArrayList(Reexports.CatalogContribution) = .empty;
+    const Workers = @import("../Workers.zig");
+    var inputs: std.ArrayList(CatalogInput) = .empty;
     for (self.index.providers, 0..) |provider, module| {
         if (provider.origin != .portable) continue;
         const package_name = self.packages.packages[provider.owner].name orelse continue;
         if (!std.mem.eql(u8, provider.name, package_name)) continue;
+        try inputs.append(self.allocator, .{ .module = module, .path = provider.path });
+    }
+    const count = @max(1, @min(Workers.max_count, self.discovery_workers, inputs.items.len / 8));
+    var cursor = std.atomic.Value(usize).init(0);
+    var readers: [Workers.max_count]CatalogReader = undefined;
+    for (readers[0..count]) |*reader| reader.* = .{ .allocator = self.allocator, .io = self.io, .inputs = inputs.items, .cursor = &cursor };
+    Workers.run(CatalogReader, readers[0..count], CatalogReader.run);
 
-        const source = try std.Io.Dir.cwd().readFileAlloc(self.io, provider.path, self.allocator, .limited(1024 * 1024));
+    // Keep diagnostics, contribution order and parser state on the caller.
+    var contributions: std.ArrayList(Reexports.CatalogContribution) = .empty;
+    for (inputs.items) |input| {
+        const module = input.module;
+        const provider = self.index.providers[module];
+        const package_name = self.packages.packages[provider.owner].name.?;
+        const source = try input.source;
         self.source_bytes_read += source.len;
         self.units[module].source = source;
         if (!containsContribution(source)) continue;

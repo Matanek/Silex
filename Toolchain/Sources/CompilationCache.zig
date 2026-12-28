@@ -542,6 +542,7 @@ fn readFiles(io: Io, paths: []const []const u8, digests: []Digest, count: u16, l
 // validity. All slices outlive the thread, including on frontend errors.
 pub const PendingSources = struct {
     thread: ?std.Thread = null,
+    readers: u16 = 0,
     paths: []const []const u8 = &.{},
     digests: []Digest = &.{},
     read_ok: bool = false,
@@ -554,7 +555,10 @@ pub const PendingSources = struct {
         for (paths) |path| if (!std.mem.endsWith(u8, path, ".sx")) return;
         self.paths = paths;
         self.digests = arena.alloc(Digest, paths.len) catch return;
-        self.thread = std.Thread.spawn(.{ .stack_size = Workers.stack_bytes }, run, .{ self, io, count - 1 }) catch null;
+        // Leave two lanes for independent module roots on four-way builds.
+        const readers = if (count == 4) 2 else count - 1;
+        self.thread = std.Thread.spawn(.{ .stack_size = Workers.stack_bytes }, run, .{ self, io, readers }) catch return;
+        self.readers = readers;
     }
 
     fn run(self: *PendingSources, io: Io, count: u16) void {

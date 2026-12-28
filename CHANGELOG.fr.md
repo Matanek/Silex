@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- Le compilateur évite des vérifications redondantes lorsque les répertoires de variantes sont absents. Il parcourt les racines de modules et lit les sources des catalogues en parallèle sur les grands projets, tout en conservant l’ordre des diagnostics.
 - Après une édition, le compilateur détecte plus tôt les sources modifiées et lit en parallèle les grands ensembles de fichiers. Il vérifie toujours chaque fichier indexé avant de réutiliser un exécutable. Le nouveau format de cache exige une première reconstruction.
 - Lors de la découverte des catalogues, le compilateur évite l’analyse lexicale des sources qui ne peuvent pas contenir le mot-clé `contribute`.
 - En Release sur ARM64, le compilateur peut regrouper les cycles complets d’additions entières sur un champ privé quand il prouve que chaque résultat intermédiaire reste représentable.
