@@ -1,0 +1,32 @@
+class Meter {
+    var total:int
+    func add(n:int) { self.total += n }
+}
+
+func accumulate(n:int) int {
+    var meter = Meter(total:7)
+    let weights = [6, 8, 2]
+    var i = 0
+    while i < n {
+        if i % 2 == 0 {
+            meter.add(weights[i % weights.count()])
+        } else {
+            meter.add(-3)
+        }
+        i += 1
+    }
+    return meter.total
+}
+
+func verify() {
+    assert(accumulate(-1) == 7)
+    let partial = [0, 6, 3, 5, 2, 10]
+    var n = 0
+    while n <= 127 {
+        assert(accumulate(n) == 7 + (n / 6) * 7 + partial[n % 6])
+        n += 1
+    }
+}
+
+test "private integer sums preserve every cycle boundary and tail" { verify() }
+func main() { verify() }

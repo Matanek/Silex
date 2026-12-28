@@ -8,6 +8,8 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- Lors de la découverte des catalogues, le compilateur évite l’analyse lexicale des sources qui ne peuvent pas contenir le mot-clé `contribute`.
+- En Release sur ARM64, le compilateur peut regrouper les cycles complets d’additions entières sur un champ privé quand il prouve que chaque résultat intermédiaire reste représentable.
 - Sur ARM64, les vérifications arithmétiques et les retours d’erreur peuvent sauter directement vers un gestionnaire proche. Le compilateur conserve le saut long pour les gestionnaires hors de portée.
 - En Release sur ARM64, le compilateur réutilise les registres SIMD pour les paires de flottants copiées puis consommées par une seule opération lorsque les deux valeurs restent disponibles. [Mesures sur macOS ARM64](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
 - Pour calculer une clé de cache native ou LLVM, le compilateur lit une seule fois chaque manifeste de package partagé et conserve l’ordre des données hachées.

@@ -148,7 +148,20 @@ pub fn discoverCatalogContributions(self: anytype) !void {
     self.catalog_contributions = try contributions.toOwnedSlice(self.allocator);
 }
 
+test "catalog discovery requires a contribution token" {
+    try std.testing.expect(!containsContribution(""));
+    try std.testing.expect(!containsContribution("let value = 42"));
+    try std.testing.expect(!containsContribution("// contribute Example {}"));
+    try std.testing.expect(!containsContribution("let text = \"contribute\""));
+    try std.testing.expect(!containsContribution("func contributeMore() {}"));
+    try std.testing.expect(containsContribution("let text = \"contribute\"\ncontribute Example {}"));
+    try std.testing.expect(containsContribution("contribute"));
+}
+
 fn containsContribution(source: []const u8) bool {
+    // The lexer matches this keyword against an exact source slice. Absence
+    // rules it out. A hit still needs tokenization (strings, comments, etc.).
+    if (std.mem.indexOf(u8, source, "contribute") == null) return false;
     var lexer = LexerModule.Lexer.init(source);
     while (true) {
         const token = lexer.next() catch return false;

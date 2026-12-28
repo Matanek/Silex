@@ -8,6 +8,8 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- During catalog discovery, the compiler skips lexical analysis of sources that cannot contain the `contribute` keyword.
+- ARM64 Release builds can combine complete cycles of checked integer additions to a private object field when every intermediate result is proven safe.
 - On ARM64, arithmetic checks and error returns can branch directly to nearby handlers. The compiler retains long branches for handlers outside conditional branch range.
 - In ARM64 Release builds, the compiler reuses SIMD registers for copied floating-point pairs consumed by a single operation when both values remain available. [macOS ARM64 measurements](Docs/Native-code-generation.md#reuse-arm64-simd-operands).
 - Native and LLVM cache keys read each shared ancestor package manifest once per key while preserving the original hash input order.

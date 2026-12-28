@@ -207,6 +207,22 @@ destruction remain explicit and ordered. The existing SSA pass transports
 the scalar state across branches and loops. This is a write-through cache of
 private state, not allocation elimination or a change to shared class identity.
 
+For a private integer field, a loop starting at zero and advancing by one
+may combine full periods of additions before entering the original loop.
+The optimizer follows each residue through the control flow. Every selected
+path must update the same field and its cached local once. A contribution
+can be a constant or an in-bounds read from a private integer literal.
+Only remainders by positive constants can expose the index to the calculation.
+The common period grows with the reachable divisors and is capped at 32.
+Unknown effects, mutable tables and unproved indices prevent grouping.
+
+For an initial value S, a largest absolute contribution M and a trip count N,
+the fast path requires at least two periods and |S| + N × M ≤ INT64_MAX.
+This covers each intermediate sum even when contributions cancel. The guard
+compares N with a precomputed limit. One complete period and the tail still
+execute in the original loop, writing the final field and any live results.
+All other counts retain the original checked loop and failure order.
+
 Native compilation currently enables this cache for ARM64 targets. X64 keeps
 the previous field-read representation: paired measurements on physical Intel
 showed a slowdown with the current X64 lowering. The requested target selects

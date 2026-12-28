@@ -132,7 +132,7 @@ pub fn optimize(allocator: std.mem.Allocator, program: Ir.Program, function: Ir.
 // edits, calls and returns of the collection reject this proof. A drop is
 // admitted only as the final use in a returning block, so folding cannot hide
 // a later access to dead storage. No readonly-type alias assumption is used.
-fn privateLengths(allocator: std.mem.Allocator, program: Ir.Program, function: Ir.Function, definitions: []const usize) ![]?usize {
+pub fn privateLengths(allocator: std.mem.Allocator, program: Ir.Program, function: Ir.Function, definitions: []const usize) ![]?usize {
     const lengths = try allocator.alloc(?usize, function.value_types.len);
     errdefer allocator.free(lengths);
     @memset(lengths, null);
@@ -212,7 +212,7 @@ pub fn deadStorage(
     return dead;
 }
 
-fn definitionCounts(allocator: std.mem.Allocator, function: Ir.Function, blocks: []const Ir.Block) ![]usize {
+pub fn definitionCounts(allocator: std.mem.Allocator, function: Ir.Function, blocks: []const Ir.Block) ![]usize {
     const definitions = try allocator.alloc(usize, function.value_types.len);
     @memset(definitions, 0);
     for (0..function.parameter_types.len + function.capture_types.len) |value| definitions[value] += 1;
@@ -251,7 +251,7 @@ fn normalizedIndex(value: i64, length: usize) ?usize {
     return @intCast(adjusted);
 }
 
-fn resultOf(instruction: Ir.Instruction) ?Ir.ValueId {
+pub fn resultOf(instruction: Ir.Instruction) ?Ir.ValueId {
     return switch (instruction) {
         .class_retain,
         .class_drop,

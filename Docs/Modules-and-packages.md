@@ -92,7 +92,10 @@ rewritten before this boundary.
 ## Collect catalog contributions
 
 Umbrella catalog contributions are discovered only in an active named
-package's portable principal module. The target package manifest authenticates
+package's portable principal module. Discovery skips tokenization for the
+catalog check when the source lacks the literal spelling `contribute`.
+The lexer still verifies every potential match, including occurrences in
+comments, strings and longer identifiers. The target package manifest authenticates
 each open catalog, and the contributor must declare that target package as a
 direct dependency. Composition accepts only public reexports whose declaration
 provider is owned by the contributor. Ownership follows the exact source

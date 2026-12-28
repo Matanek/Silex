@@ -26,7 +26,7 @@ pub fn optimize(allocator: Allocator, program: Ir.Program, original: Ir.Function
             scalar = false;
         };
         if (!scalar) continue;
-        function = try cacheObject(allocator, function, init);
+        function = try cacheObject(allocator, program, function, init);
     }
     return function;
 }
@@ -44,7 +44,7 @@ fn mark(values: []bool, index: usize, changed: *bool) void {
     }
 }
 
-fn cacheObject(allocator: Allocator, function: Ir.Function, init: Ir.Instruction.StructureInit) !Ir.Function {
+fn cacheObject(allocator: Allocator, program: Ir.Program, function: Ir.Function, init: Ir.Instruction.StructureInit) !Ir.Function {
     const aliases = try allocator.alloc(bool, function.value_types.len);
     defer allocator.free(aliases);
     const locals = try allocator.alloc(bool, function.local_types.len);
@@ -173,5 +173,5 @@ fn cacheObject(allocator: Allocator, function: Ir.Function, init: Ir.Instruction
     var result = function;
     result.local_types = try local_types.toOwnedSlice(allocator);
     result.blocks = blocks;
-    return result;
+    return @import("PeriodicReduction.zig").optimize(allocator, program, result, init, aliases, fields);
 }

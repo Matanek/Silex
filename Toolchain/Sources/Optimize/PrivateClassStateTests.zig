@@ -221,3 +221,65 @@ test "private class state cost policy follows the requested target architecture"
         try std.testing.expect(checked);
     }
 }
+
+const periodic_source =
+    \\class Meter {
+    \\    var total:int
+    \\    func add(n:int) { self.total += n }
+    \\}
+    \\func accumulate(n:int) int {
+    \\    var meter = Meter(total:7)
+    \\    let weights = [6, 8, 2]
+    \\    var i = 0
+    \\    while i < n {
+    \\        if i % 2 == 0 { meter.add(weights[i % weights.count()]) } else { meter.add(-3) }
+    \\        i += 1
+    \\    }
+    \\    return meter.total
+    \\}
+    \\func main() {
+    \\    print(accumulate(-3))
+    \\    print(accumulate(0))
+    \\    print(accumulate(19))
+    \\    print(accumulate(120))
+    \\}
+;
+
+test "periodic private sums retain the tail and skip complete cycles" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frontend = Frontend.Frontend.init(a);
+    const input = try frontend.compile(periodic_source);
+    const program = try Release.optimizeWithOptions(a, input.ir, .{ .verify_each_pass = true });
+    const result = try Interpreter.runCapture(a, program);
+    try std.testing.expectEqualStrings("7\n7\n34\n147\n", result.stdout);
+    for (program.functions) |function| {
+        if (!std.mem.eql(u8, function.name, "accumulate")) continue;
+        for (function.blocks) |block| for (block.instructions) |inst| {
+            if (inst == .binary and inst.binary.operator == .multiply) return;
+        };
+    }
+    return error.NoCycleReduction;
+}
+
+test "periodic private sums reject observable effects and unsafe indices" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "i += 1", "print(i); i += 1" },
+        .{ "i += 1", "i += 2" },
+        .{ "i % weights.count()", "i % 5" },
+        .{ "meter.add(-3)", "meter.add(i)" },
+        .{ "i % 2", "i % 37" },
+        .{ "total:7", "total:9223372036854775806" },
+    }) |edit| {
+        var frontend = Frontend.Frontend.init(a);
+        const input = try frontend.compile(try std.mem.replaceOwned(u8, a, periodic_source, edit[0], edit[1]));
+        const prog = try Release.optimizeWithOptions(a, input.ir, .{ .verify_each_pass = true });
+        for (prog.functions) |function| for (function.blocks) |block| for (block.instructions) |inst| {
+            if (inst == .binary) try std.testing.expect(inst.binary.operator != .multiply);
+        };
+    }
+}
