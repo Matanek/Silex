@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Workers = @import("Workers.zig");
 const Blake3 = std.crypto.hash.Blake3;
 const Ir = @import("Ir.zig");
 const Ast = @import("Ast.zig");
@@ -10,7 +11,7 @@ const Modules = @import("Modules.zig");
 
 // This identity describes the on-disk schema only. Compiler implementation
 // changes are covered automatically by the digest of the running executable.
-pub const format = "silex-cache-v84-callback-logical-inputs";
+pub const format = "silex-cache-v85-file-digests";
 const State = struct { files: []const []const u8 };
 
 const generated_cache_roots = [_][]const u8{
@@ -44,7 +45,26 @@ pub fn statistics() Statistics {
     return active_statistics;
 }
 
+const Digest = [Blake3.digest_length]u8;
+
+pub const Observation = struct {
+    path: []const u8,
+    digest: Digest,
+
+    pub fn init(path: []const u8, source: []const u8) Observation {
+        var result: Observation = .{ .path = path, .digest = undefined };
+        Blake3.hash(source, &result.digest, .{});
+        return result;
+    }
+
+    pub fn unchanged(self: Observation, io: Io) bool {
+        const actual = fileDigest(io, self.path, 1024 * 1024) catch return false;
+        return std.mem.eql(u8, &self.digest, &actual);
+    }
+};
+
 pub const BackendState = struct {
+    observations: []const Observation,
     discovery: [Blake3.digest_length]u8,
     files: []const []const u8,
     providers: []const Packages.BoundaryProvider,
@@ -57,10 +77,10 @@ const RetainedFile = struct {
     kind: enum { file, tree },
 };
 
-pub fn maintain(allocator: Allocator, io: Io) void {
+pub fn maintain(allocator: Allocator, io: Io, workers: u16) void {
     active_statistics = .{};
     active_session_started_at = Io.Clock.real.now(io).nanoseconds;
-    const identity = ensureCompilerIdentity(io) catch {
+    const identity = ensureCompilerIdentity(io, workers) catch {
         // If the running executable cannot be identified, preserving old
         // generated code would be unsafe. Keep caching usable for this process,
         // but start it from an empty generation on every invocation.
@@ -215,21 +235,66 @@ fn oldestFirst(_: void, left: RetainedFile, right: RetainedFile) bool {
     return std.mem.lessThan(u8, left.path, right.path);
 }
 
-fn ensureCompilerIdentity(io: Io) ![Blake3.digest_length]u8 {
+// The four ranges are part of the cache format, independent of how many
+// workers are available. Every range reads the same open executable handle.
+const IdentityPart = struct {
+    io: Io,
+    file: Io.File,
+    begin: u64,
+    end: u64,
+    result: ?Digest = null,
+
+    fn run(self: *IdentityPart) void {
+        const Hash = if (comptime @import("builtin").cpu.arch == .aarch64 and
+            std.Target.aarch64.featureSetHas(@import("builtin").cpu.features, .sha2))
+            std.crypto.hash.sha2.Sha256
+        else
+            Blake3;
+        var hash = Hash.init(.{});
+        var buffer: [64 * 1024]u8 = undefined;
+        var offset = self.begin;
+        while (offset < self.end) {
+            const size: usize = @intCast(@min(self.end - offset, buffer.len));
+            const n = self.file.readPositionalAll(self.io, buffer[0..size], offset) catch return;
+            if (n != size) return;
+            hash.update(buffer[0..n]);
+            offset += n;
+        }
+        var digest: Digest = undefined;
+        hash.final(&digest);
+        self.result = digest;
+    }
+};
+
+fn executableIdentity(io: Io, file: Io.File, workers: u16) !Digest {
+    const size = (try file.stat(io)).size;
+    if (size == 0) return error.EmptyExecutable;
+    var parts: [4]IdentityPart = undefined;
+    const stride = size / parts.len;
+    for (&parts, 0..) |*part, i| {
+        part.* = .{ .io = io, .file = file, .begin = i * stride, .end = if (i == parts.len - 1) size else (i + 1) * stride };
+    }
+    const width = @max(1, @min(workers, Workers.max_count, parts.len));
+    var i: usize = 0;
+    while (i < parts.len) : (i += width) Workers.run(IdentityPart, parts[i..@min(i + width, parts.len)], IdentityPart.run);
+    var hash = Blake3.init(.{});
+    hash.update(format);
+    hash.update(std.mem.asBytes(&size));
+    for (&parts) |*part| {
+        const digest = part.result orelse return error.ExecutableReadFailed;
+        hash.update(&digest);
+    }
+    if ((try file.stat(io)).size != size) return error.ExecutableChanged;
+    var identity: Digest = undefined;
+    hash.final(&identity);
+    return identity;
+}
+
+fn ensureCompilerIdentity(io: Io, workers: u16) !Digest {
     if (active_compiler_identity) |identity| return identity;
     const executable = try std.process.openExecutable(io, .{});
     defer executable.close(io);
-    var hasher = Blake3.init(.{});
-    var buffer: [64 * 1024]u8 = undefined;
-    var offset: u64 = 0;
-    while (true) {
-        const amount = try executable.readPositionalAll(io, &buffer, offset);
-        if (amount == 0) break;
-        hasher.update(buffer[0..amount]);
-        offset += amount;
-    }
-    var identity: [Blake3.digest_length]u8 = undefined;
-    hasher.final(&identity);
+    const identity = try executableIdentity(io, executable, workers);
     active_compiler_identity = identity;
     return identity;
 }
@@ -304,7 +369,8 @@ pub fn discoveryKey(allocator: Allocator, graph: Packages.Graph, index: Modules.
 pub fn loadBackendState(allocator: Allocator, io: Io, source_path: []const u8, target_name: []const u8, backend: []const u8) ?BackendState {
     const state_digest = artifactKey("backend-input-state", &.{ source_path, target_name, backend });
     const state_bytes = load(allocator, io, state_digest, "state") orelse return null;
-    return std.json.parseFromSliceLeaky(BackendState, allocator, state_bytes, .{}) catch null;
+    const state = std.json.parseFromSliceLeaky(BackendState, allocator, state_bytes, .{}) catch return null;
+    return state;
 }
 
 pub fn storeBackendState(
@@ -317,8 +383,10 @@ pub fn storeBackendState(
     providers: []const Packages.BoundaryProvider,
     graph: Packages.Graph,
     index: Modules.Index,
+    observations: []const Observation,
 ) void {
     const state_payload = std.json.Stringify.valueAlloc(allocator, BackendState{
+        .observations = observations,
         .discovery = discoveryKey(allocator, graph, index) catch return,
         .files = files,
         .providers = providers,
@@ -396,39 +464,7 @@ pub fn key(
     command: []const u8,
     variant: []const u8,
 ) ![Blake3.digest_length]u8 {
-    const paths = try allocator.dupe([]const u8, files);
-    defer allocator.free(paths);
-    std.mem.sort([]const u8, paths, {}, lessThan);
-    var hasher = Blake3.init(.{});
-    updateCompilerIdentity(&hasher);
-    hasher.update(command);
-    hasher.update(variant);
-    var manifests = ManifestReads{ .allocator = allocator, .io = io };
-    defer manifests.deinit();
-    for (paths) |path| {
-        hasher.update(path);
-        // Backend cache keys also cover boundary archives. SDL3 alone is larger
-        // than a regular source file, so the key must accept package artifacts
-        // without silently disabling the linked-executable cache.
-        const source = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(512 * 1024 * 1024));
-        defer allocator.free(source);
-        hasher.update(source);
-        try manifests.hashAncestors(&hasher, path);
-    }
-    var digest: [Blake3.digest_length]u8 = undefined;
-    hasher.final(&digest);
-    return digest;
-}
-
-pub fn nativeKey(
-    allocator: Allocator,
-    io: Io,
-    files: []const []const u8,
-    providers: []const Packages.BoundaryProvider,
-    command: []const u8,
-    variant: []const u8,
-) ![Blake3.digest_length]u8 {
-    return backendKey(allocator, io, files, providers, command, variant);
+    return inputKey(allocator, io, files, &.{}, command, variant, 1, 512 * 1024 * 1024, null);
 }
 
 pub fn backendKey(
@@ -438,21 +474,161 @@ pub fn backendKey(
     providers: []const Packages.BoundaryProvider,
     command: []const u8,
     variant: []const u8,
-) ![Blake3.digest_length]u8 {
-    const paths = try allocator.dupe([]const u8, files);
-    defer allocator.free(paths);
-    std.mem.sort([]const u8, paths, {}, lessThan);
+) !Digest {
+    return backendKeyWithWorkers(allocator, io, files, providers, command, variant, 1);
+}
+
+pub fn backendKeyWithWorkers(
+    allocator: Allocator,
+    io: Io,
+    files: []const []const u8,
+    providers: []const Packages.BoundaryProvider,
+    command: []const u8,
+    variant: []const u8,
+    workers: u16,
+) !Digest {
+    return inputKey(allocator, io, files, providers, command, variant, workers, 128 * 1024 * 1024, null);
+}
+
+fn fileDigest(io: Io, path: []const u8, limit: u64) !Digest {
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var hash = Blake3.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const n = try file.readPositionalAll(io, &buffer, offset);
+        offset += n;
+        if (offset > limit) return error.StreamTooLong;
+        hash.update(buffer[0..n]);
+        if (n < buffer.len) break;
+    }
+    var digest: Digest = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+const FileBatch = struct {
+    io: Io,
+    paths: []const []const u8,
+    digests: []Digest,
+    limit: u64,
+    failure: ?anyerror = null,
+
+    fn run(self: *FileBatch) void {
+        for (self.paths, self.digests) |path, *digest| {
+            digest.* = fileDigest(self.io, path, self.limit) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    }
+};
+
+const FileLimit = 128 * 1024 * 1024;
+
+fn readFiles(io: Io, paths: []const []const u8, digests: []Digest, count: u16, limit: u64) !void {
+    var batches: [Workers.max_count]FileBatch = undefined;
+    for (batches[0..count], 0..) |*batch, i| {
+        const first = i * paths.len / count;
+        const end = (i + 1) * paths.len / count;
+        batch.* = .{ .io = io, .paths = paths[first..end], .digests = digests[first..end], .limit = limit };
+    }
+    Workers.run(FileBatch, batches[0..count], FileBatch.run);
+    for (batches[0..count]) |batch| if (batch.failure) |err| return err;
+}
+
+// Only the CLI owns this job. The previous index predicts work, never
+// validity. All slices outlive the thread, including on frontend errors.
+pub const PendingSources = struct {
+    thread: ?std.Thread = null,
+    paths: []const []const u8 = &.{},
+    digests: []Digest = &.{},
+    read_ok: bool = false,
+    accepted: bool = false,
+    inconsistent: bool = false,
+
+    pub fn start(self: *PendingSources, arena: Allocator, io: Io, paths: []const []const u8, workers: u16) void {
+        const count = Workers.selectedCount(paths.len, workers);
+        if (count < 2) return;
+        for (paths) |path| if (!std.mem.endsWith(u8, path, ".sx")) return;
+        self.paths = paths;
+        self.digests = arena.alloc(Digest, paths.len) catch return;
+        self.thread = std.Thread.spawn(.{ .stack_size = Workers.stack_bytes }, run, .{ self, io, count - 1 }) catch null;
+    }
+
+    fn run(self: *PendingSources, io: Io, count: u16) void {
+        readFiles(io, self.paths, self.digests, count, FileLimit) catch return;
+        self.read_ok = true;
+    }
+
+    pub fn join(self: *PendingSources) void {
+        if (self.thread) |t| t.join();
+        self.thread = null;
+    }
+
+    pub fn verify(self: *PendingSources, files: []const []const u8, units: []const @import("Project/Reexports.zig").Unit) void {
+        self.join();
+        // Resources outside the module table take the regular path. Compare
+        // every byte sequence observed by the frontend to the speculative
+        // read, including catalog and public-surface scans.
+        if (!self.read_ok or files.len != self.paths.len or files.len != units.len) return;
+        for (files, self.paths) |path, previous| if (!std.mem.eql(u8, path, previous)) return;
+        for (units, self.digests) |unit, actual| {
+            const source = unit.source orelse continue;
+            var expected: Digest = undefined;
+            Blake3.hash(source, &expected, .{});
+            if (!std.mem.eql(u8, &actual, &expected)) {
+                self.inconsistent = true;
+                return;
+            }
+        }
+        self.accepted = true;
+    }
+
+    pub fn key(self: *const PendingSources, allocator: Allocator, io: Io, files: []const []const u8, providers: []const Packages.BoundaryProvider, command: []const u8, variant: []const u8, workers: u16) !Digest {
+        if (self.inconsistent) return error.SourceChanged;
+        return inputKey(allocator, io, files, providers, command, variant, workers, FileLimit, if (self.accepted) self.digests else null);
+    }
+};
+
+fn inputKey(
+    allocator: Allocator,
+    io: Io,
+    files: []const []const u8,
+    providers: []const Packages.BoundaryProvider,
+    command: []const u8,
+    variant: []const u8,
+    workers: u16,
+    limit: u64,
+    ready: ?[]const Digest,
+) !Digest {
+    const order = try allocator.alloc(usize, files.len);
+    defer allocator.free(order);
+    for (order, 0..) |*index, i| index.* = i;
+    std.mem.sort(usize, order, files, struct {
+        fn before(paths: []const []const u8, l: usize, r: usize) bool {
+            return std.mem.lessThan(u8, paths[l], paths[r]);
+        }
+    }.before);
+    const scratch = try allocator.alloc(Digest, if (ready == null) files.len else 0);
+    defer allocator.free(scratch);
+    if (ready == null) try readFiles(io, files, scratch, Workers.selectedCount(files.len, workers), limit);
+    const digests = ready orelse scratch;
+    // Fold in path order, independently of completion order. Workers have
+    // no access to the caller's allocator or the shared manifest map.
     var hasher = Blake3.init(.{});
     updateCompilerIdentity(&hasher);
     hasher.update(command);
     hasher.update(variant);
     var manifests = ManifestReads{ .allocator = allocator, .io = io };
     defer manifests.deinit();
-    for (paths) |path| {
+    for (order) |index| {
+        const path = files[index];
+        const digest = &digests[index];
+        hasher.update(std.mem.asBytes(&path.len));
         hasher.update(path);
-        const source = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(128 * 1024 * 1024));
-        defer allocator.free(source);
-        hasher.update(source);
+        hasher.update(digest);
         try manifests.hashAncestors(&hasher, path);
     }
     for (providers) |provider| {
@@ -682,10 +858,6 @@ fn entryPathAt(
     return std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ directory, hex, kind });
 }
 
-fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-    return std.mem.lessThan(u8, left, right);
-}
-
 test "manifest reads replay each occurrence and expire between keys" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -892,7 +1064,7 @@ test "compact native state serialization retains linked boundary providers" {
         .frameworks = &.{"Metal"},
         .libraries = &.{},
     }};
-    const state = BackendState{ .discovery = @splat(0), .files = files, .providers = providers };
+    const state = BackendState{ .observations = &.{Observation.init("Main.sx", "test")}, .discovery = @splat(0), .files = files, .providers = providers };
     const payload = try std.json.Stringify.valueAlloc(allocator, state, .{});
     const loaded = try std.json.parseFromSliceLeaky(BackendState, allocator, payload, .{});
 
@@ -948,4 +1120,85 @@ test "output parent accepts an existing symbolic link to a directory" {
 
     var opened = try temporary.dir.openDir(std.testing.io, "alias", .{});
     opened.close(std.testing.io);
+}
+
+test "backend cache key validation preserves every input across worker counts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &dir.sub_path });
+    defer a.free(root);
+    const one = try std.fs.path.join(a, &.{ root, "one" });
+    defer a.free(one);
+    const two = try std.fs.path.join(a, &.{ root, "two" });
+    defer a.free(two);
+    try dir.dir.writeFile(io, .{ .sub_path = "one", .data = "first" });
+    try dir.dir.writeFile(io, .{ .sub_path = "two", .data = "last" });
+    var files = [_][]const u8{one} ** 257;
+    files[256] = two;
+    const initial = try backendKeyWithWorkers(a, io, &files, &.{}, "compile", "release", 1);
+    std.mem.swap([]const u8, &files[0], &files[256]);
+    try std.testing.expectEqual(initial, try backendKeyWithWorkers(a, io, &files, &.{}, "compile", "release", 4));
+    try dir.dir.writeFile(io, .{ .sub_path = "two", .data = "past" });
+    const edited = try backendKeyWithWorkers(a, io, &files, &.{}, "compile", "release", 4);
+    try std.testing.expect(!std.mem.eql(u8, &initial, &edited));
+    try dir.dir.deleteFile(io, "two");
+    try std.testing.expectError(error.FileNotFound, backendKeyWithWorkers(a, io, &files, &.{}, "compile", "release", 4));
+}
+
+test "cache key read ahead must match both the current index and observed source bytes" {
+    const Unit = @import("Project/Reexports.zig").Unit;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &dir.sub_path, "Main.sx" });
+    try dir.dir.writeFile(io, .{ .sub_path = "Main.sx", .data = "first" });
+    const files = [_][]const u8{path} ** 256;
+    const units = try a.alloc(Unit, files.len);
+    @memset(units, .{});
+    units[0].source = "first";
+    var job: PendingSources = .{};
+    job.start(a, io, &files, 4);
+    job.verify(&files, units);
+    if (!job.read_ok) return error.SkipZigTest;
+    try std.testing.expect(job.accepted);
+    const expected = try backendKey(a, io, &files, &.{}, "compile", "release");
+    try std.testing.expectEqual(expected, try job.key(a, io, &files, &.{}, "compile", "release", 4));
+
+    var changed = job;
+    changed.accepted = false;
+    units[0].source = "other";
+    changed.verify(&files, units);
+    try std.testing.expectError(error.SourceChanged, changed.key(a, io, &files, &.{}, "compile", "release", 4));
+    var moved = job;
+    moved.accepted = false;
+    var other = files;
+    other[0] = "Other.sx";
+    moved.verify(&other, units);
+    try std.testing.expect(!moved.accepted and !moved.inconsistent);
+}
+
+test "cache key compiler identity covers all four ranges and the uneven tail" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var data = [_]u8{0} ** (4 * 65536 + 3);
+    try dir.dir.writeFile(io, .{ .sub_path = "compiler", .data = &data });
+    const original = try dir.dir.openFile(io, "compiler", .{});
+    const expected = try executableIdentity(io, original, 1);
+    for (2..5) |count| try std.testing.expectEqual(expected, try executableIdentity(io, original, @intCast(count)));
+    original.close(io);
+    for ([_]usize{ 0, 65536, 131072, 196608, data.len - 1 }) |index| {
+        data[index] = 1;
+        try dir.dir.writeFile(io, .{ .sub_path = "compiler", .data = &data });
+        const edited = try dir.dir.openFile(io, "compiler", .{});
+        defer edited.close(io);
+        const actual = try executableIdentity(io, edited, 4);
+        try std.testing.expect(!std.mem.eql(u8, &expected, &actual));
+        data[index] = 0;
+    }
 }

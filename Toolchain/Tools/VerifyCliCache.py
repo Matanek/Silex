@@ -50,11 +50,55 @@ def verify_shared_functions(compiler):
         print("shared module reused across entries; edited callee rebuilt independently", flush=True)
 
 
+def verify_parallel_sources(compiler):
+    """Cover both the speculative miss and a full hit on a large index."""
+    with tempfile.TemporaryDirectory(prefix="silex-indexed-") as directory:
+        root = Path(directory)
+        (root / "Package.json").write_text('{"sources":"."}\n')
+        source = root / "Main.sx"
+        helper = root / "Helper.sx"
+        source.write_text("use Module.Helper.answer\nfunc main() { print(answer()) }\n")
+        helper.write_text("public func answer() int { return 41 }\n")
+        for index in range(260):
+            unused = root / f"Extra{index}.sx"
+            unused.write_text("public func other() int { return 1 }\n")
+        trace, program = root / "trace.json", root / "program"
+        env = dict(os.environ, SILEX_COMPILATION_TRACE=str(trace),
+                   SILEX_USER_PACKAGE_ALLOWLIST="STD")
+
+        def build(workers, state, expected):
+            env["SILEX_COMPILATION_WORKERS"] = str(workers)
+            cmd = [str(compiler), "compile", str(source), "--release", "-o", str(program)]
+            subprocess.run(cmd, check=True, env=env)
+            report = json.loads(trace.read_text())
+            assert report["cache_result"] == state, report
+            assert report["metrics"]["dependency_files"] >= 261 or state == "hit_before_frontend"
+            assert subprocess.check_output([str(program)]).strip() == str(expected).encode()
+            cached = program.read_bytes()
+            subprocess.run(cmd + ["--nocache"], check=True, env=env)
+            assert cached == program.read_bytes()
+
+        build(1, "miss", 41)
+        build(4, "hit_before_frontend", 41)
+        for file, old, new, result in [(helper, "41", "42", 42), (unused, "1", "2", 42)]:
+            stat = file.stat()
+            file.write_text(file.read_text().replace(old, new))
+            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            build(4, "miss", result)
+            build(1, "hit_before_frontend", result)
+        helper.write_text("public func answer() int { return 43 }\n")
+        unused.unlink()
+        build(4, "miss", 43)
+        build(4, "hit_before_frontend", 43)
+        print("parallel validation preserves indexed contents and dependency edits", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     args = parser.parse_args()
     compiler = args.compiler.resolve(strict=True)
+    verify_parallel_sources(compiler)
     verify_shared_functions(compiler)
     with tempfile.TemporaryDirectory(prefix="silex-cli-cache-") as directory:
         root = Path(directory)

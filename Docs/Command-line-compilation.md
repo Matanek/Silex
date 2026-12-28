@@ -159,8 +159,12 @@ selected compiler worker count, cache result, success state, total elapsed
 time, phase durations, and structural metrics. Native compilation selects one
 worker below 256 reachable functions. Larger programs use up to four workers,
 bounded by the host CPU count, for independent Release optimization and ARM64
-function lowering; global transformations, cache access, emission, linking,
-and publication remain sequential barriers. The private
+function lowering. Compiler identity and large executable input sets can
+use up to four readers even for a small reachable program. Input sets below
+256 files use one reader. A preliminary read during analysis reserves one
+worker for the frontend. The trace worker count describes function passes.
+Global transformations, cache publication, emission and linking remain
+sequential barriers. The private
 `SILEX_COMPILATION_WORKERS` benchmark variable can request a count, still
 bounded to this policy. It is not a supported command-line setting or a public
 configuration contract.

@@ -224,7 +224,6 @@ pub const Session = struct {
         generated_functions: []const Ir.Function,
         dependencies: Dependencies,
     ) void {
-        const context = self.buildContext() catch return;
         var functions: std.ArrayList(CachedFunction) = .empty;
         for (source_functions, source_keys) |function, key| {
             self.appendCacheable(&functions, key, function.?) catch return;
@@ -233,6 +232,7 @@ pub const Session = struct {
             self.appendCacheable(&functions, key, function) catch return;
         }
         if (functions.items.len == 0) return;
+        const context = self.buildContext() catch return;
         self.functions_stored = functions.items.len;
         const asset_digest = assetDigest(self.allocator, self.io, dependencies.shader_files, dependencies.embedded_file_uses) catch return;
         const artifact = Artifact{

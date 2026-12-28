@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- Après une édition, le compilateur détecte plus tôt les sources modifiées et lit en parallèle les grands ensembles de fichiers. Il vérifie toujours chaque fichier indexé avant de réutiliser un exécutable. Le nouveau format de cache exige une première reconstruction.
 - Lors de la découverte des catalogues, le compilateur évite l’analyse lexicale des sources qui ne peuvent pas contenir le mot-clé `contribute`.
 - En Release sur ARM64, le compilateur peut regrouper les cycles complets d’additions entières sur un champ privé quand il prouve que chaque résultat intermédiaire reste représentable.
 - Sur ARM64, les vérifications arithmétiques et les retours d’erreur peuvent sauter directement vers un gestionnaire proche. Le compilateur conserve le saut long pour les gestionnaires hors de portée.

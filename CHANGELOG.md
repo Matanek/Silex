@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- Incremental builds detect edited sources earlier and read large sets of cache inputs in parallel. The compiler still checks every indexed file before reusing an executable. The new cache format requires one initial rebuild.
 - During catalog discovery, the compiler skips lexical analysis of sources that cannot contain the `contribute` keyword.
 - ARM64 Release builds can combine complete cycles of checked integer additions to a private object field when every intermediate result is proven safe.
 - On ARM64, arithmetic checks and error returns can branch directly to nearby handlers. The compiler retains long branches for handlers outside conditional branch range.

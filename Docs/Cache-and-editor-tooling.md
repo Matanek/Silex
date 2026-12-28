@@ -15,6 +15,23 @@ entries are misses, and atomic publication prevents readers from observing
 partial data. Native images use target-specific Mach-O, ELF or PE cache
 kinds.
 
+On an executable lookup, the previous compilation can rule out an early
+hit by checking up to eight loaded project sources. Matching this sample
+never authorizes reuse. All indexed files, including unimported modules,
+still participate in the content key. Source digests are folded in sorted
+path order, independently of worker scheduling. The running compiler is
+read in four fixed ranges, including any final partial range. Its identity
+is the same for every worker count. The changed private format invalidates
+older generations.
+
+After a sampled edit, a source-only index can be read concurrently with the
+frontend. The compiler joins this work even on an error. Reuse of the reads
+requires identical ordered paths, no extra resources, and agreement with
+the contents observed by the current frontend. An index change, missing
+file or failed read discards the speculative work. Conflicting source bytes
+prevent publishing the entry IR, backend state or executable for this build.
+Manifest and boundary checks still use the current build inputs.
+
 The semantic package cache fingerprints the composed and specialized AST.
 Ordinary project function bodies that cannot be evaluated at compile time
 are analyzed again and omitted from this key. Declaration signatures, field

@@ -974,7 +974,7 @@ fn testSource(init: std.process.Init, allocator: std.mem.Allocator, args: []cons
     };
     if (options.backend == .llvm) return testSourceLlvm(init, allocator, options);
     if (options.cache) {
-        CompilationCache.maintain(allocator, init.io);
+        CompilationCache.maintain(allocator, init.io, compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold));
     }
     defer if (options.cache) CompilationCache.maintainAfterMutation(allocator, init.io);
     const target = TargetModule.Target.host() orelse {
@@ -1184,7 +1184,7 @@ fn testSourceLlvm(
     }
     const tools = try LlvmBackend.resolveTools(init, allocator) orelse return 1;
     if (options.cache) {
-        CompilationCache.maintain(allocator, init.io);
+        CompilationCache.maintain(allocator, init.io, compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold));
     }
     defer if (options.cache) CompilationCache.maintainAfterMutation(allocator, init.io);
     const input_stat = Io.Dir.cwd().statFile(init.io, options.source_path, .{}) catch |err| {
@@ -1450,7 +1450,7 @@ fn runSource(init: std.process.Init, allocator: std.mem.Allocator, args: []const
         std.debug.print("silex: 'run' requires a recognized host target\n", .{});
         return 1;
     };
-    if (options.cache) CompilationCache.maintain(allocator, init.io);
+    if (options.cache) CompilationCache.maintain(allocator, init.io, compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold));
     var resolved_options = options;
     resolved_options.source_path = source_path;
     const output_path = try runArtifactPath(allocator, resolved_options, target);
@@ -1488,7 +1488,7 @@ fn interpretSource(init: std.process.Init, allocator: std.mem.Allocator, args: [
         std.debug.print("silex: 'interpret' requires a recognized host target\n", .{});
         return 1;
     };
-    if (options.cache) CompilationCache.maintain(allocator, init.io);
+    if (options.cache) CompilationCache.maintain(allocator, init.io, compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold));
     defer if (options.cache) CompilationCache.maintainAfterMutation(allocator, init.io);
     var boundaries: []const Boundary.Function = &.{};
     const cached_ir = if (options.cache) CompilationCache.loadIr(allocator, init.io, options.source_path, target.name()) else null;
@@ -1564,11 +1564,25 @@ fn compileSource(init: std.process.Init, allocator: std.mem.Allocator, args: []c
             return 1;
         },
     };
-    if (options.cache) CompilationCache.maintain(allocator, init.io);
+    if (options.cache) CompilationCache.maintain(allocator, init.io, compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold));
     return switch (options.backend) {
         .native => compileNativeOptions(init, allocator, options, false, .compile),
         .llvm => compileLlvmOptions(init, allocator, options, false, .compile),
     };
+}
+
+// A small sample of previously loaded sources can reject an obsolete
+// snapshot cheaply. It never authorizes reuse, even if every byte matches.
+fn observedSources(compiler: *const Project.Compiler, storage: []CompilationCache.Observation) []const CompilationCache.Observation {
+    var count: usize = 0;
+    for (compiler.units, compiler.index.providers) |unit, provider| {
+        if (unit.state != .loaded or provider.owner != 0) continue;
+        const source = unit.source orelse continue;
+        storage[count] = CompilationCache.Observation.init(provider.path, source);
+        count += 1;
+        if (count == storage.len) break;
+    }
+    return storage[0..count];
 }
 
 fn validatedBackendState(
@@ -1577,8 +1591,15 @@ fn validatedBackendState(
     options: Cli.CompileOptions,
     target: TargetModule.Target,
     backend: []const u8,
+    pending: *CompilationCache.PendingSources,
 ) ?CompilationCache.BackendState {
     const state = CompilationCache.loadBackendState(allocator, init.io, options.source_path, target.name(), backend) orelse return null;
+    // A changed source rules out an exact hit. Its previous sibling paths
+    // are a read-ahead hint while the frontend resolves the current graph.
+    for (state.observations) |observation| if (!observation.unchanged(init.io)) {
+        pending.start(allocator, init.io, state.files, compilationWorkerCount(init.environ_map, state.files.len));
+        return null;
+    };
     // Source bytes alone cannot detect a package being relinked, installed,
     // removed or excluded by the package-discovery configuration.
     const packages_root = globalPackagesRoot(allocator, init.environ_map) catch return null;
@@ -1646,12 +1667,14 @@ fn compileLlvmOptions(
         "llvm:{s}:{s}:{s}:{s}:{s}:{s}:{s}:{s}",
         .{ build_options.version, LlvmBackend.version, tools.opt, tools.llc, tools.cpu, target.name(), @tagName(options.mode), options.source_path },
     );
+    var pending: CompilationCache.PendingSources = .{};
+    defer pending.join();
     const executable_kind = target.executableKind();
     if (options.cache and !emit_ir) {
         var cache_span = trace.span(.cache_validation);
         defer cache_span.finish();
-        if (validatedBackendState(init, allocator, options, target, "llvm")) |state| {
-            const key = CompilationCache.backendKey(allocator, init.io, state.files, state.providers, "llvm-compile-v1", variant) catch null;
+        if (validatedBackendState(init, allocator, options, target, "llvm", &pending)) |state| {
+            const key = CompilationCache.backendKeyWithWorkers(allocator, init.io, state.files, state.providers, "llvm-compile-v1", variant, compilationWorkerCount(init.environ_map, state.files.len)) catch null;
             if (key) |digest| if (CompilationCache.executableExists(allocator, init.io, digest, executable_kind)) {
                 progress.stage(.cache);
                 var output_span = trace.span(.output_write);
@@ -1714,7 +1737,8 @@ fn compileLlvmOptions(
     trace.metrics.boundaries = compilation.boundaries.len;
     trace.metrics.boundary_providers = boundary_providers.len;
     trace.metrics.dependency_files = compilation.files.len;
-    if (options.cache and compilation.boundaries.len == 0) {
+    pending.verify(compilation.files, compiler.units);
+    if (options.cache and !pending.inconsistent and compilation.boundaries.len == 0) {
         var cache_span = trace.span(.cache_update);
         defer cache_span.finish();
         CompilationCache.storeIr(
@@ -1727,7 +1751,8 @@ fn compileLlvmOptions(
         );
     }
 
-    if (options.cache) CompilationCache.storeBackendState(
+    var observations: [8]CompilationCache.Observation = undefined;
+    if (options.cache and !pending.inconsistent) CompilationCache.storeBackendState(
         allocator,
         init.io,
         options.source_path,
@@ -1737,6 +1762,7 @@ fn compileLlvmOptions(
         boundary_providers,
         compilation.packages,
         compiler.index,
+        observedSources(&compiler, &observations),
     );
 
     const backend_input = try BackendTransfer.transfer(allocator, .{
@@ -1795,13 +1821,14 @@ fn compileLlvmOptions(
     }
 
     const cache_key = if (options.cache)
-        CompilationCache.backendKey(
+        pending.key(
             allocator,
             init.io,
             backend_input.files,
             backend_input.providers,
             "llvm-compile-v1",
             variant,
+            compilationWorkerCount(init.environ_map, backend_input.files.len),
         ) catch null
     else
         null;
@@ -1899,6 +1926,8 @@ fn compileNativeOptions(
     var progress = CliProgress.Build.init(init.io);
     defer progress.finish();
     progress.source(.analyze, options.source_path);
+    var pending: CompilationCache.PendingSources = .{};
+    defer pending.join();
     const executable_kind = target.executableKind();
     const native_variant = try std.fmt.allocPrint(
         allocator,
@@ -1908,14 +1937,15 @@ fn compileNativeOptions(
     {
         var cache_span = trace.span(.cache_validation);
         defer cache_span.finish();
-        if (options.cache) if (validatedBackendState(init, allocator, options, target, "native")) |state| {
-            const digest = CompilationCache.nativeKey(
+        if (options.cache) if (validatedBackendState(init, allocator, options, target, "native", &pending)) |state| {
+            const digest = CompilationCache.backendKeyWithWorkers(
                 allocator,
                 init.io,
                 state.files,
                 state.providers,
                 "compile",
                 native_variant,
+                compilationWorkerCount(init.environ_map, state.files.len),
             ) catch null;
             if (digest) |key| if (CompilationCache.executableExists(allocator, init.io, key, executable_kind)) {
                 progress.target(target.name(), @tagName(options.mode));
@@ -1994,10 +2024,12 @@ fn compileNativeOptions(
         {
             var cache_span = trace.span(.cache_update);
             defer cache_span.finish();
-            if (options.cache and boundaries.len == 0) {
+            pending.verify(compilation.files, compiler.units);
+            if (options.cache and !pending.inconsistent and boundaries.len == 0) {
                 CompilationCache.storeIr(allocator, init.io, options.source_path, target.name(), compilation.cache_files, compilation.ir);
             }
-            if (options.cache) CompilationCache.storeBackendState(
+            var observations: [8]CompilationCache.Observation = undefined;
+            if (options.cache and !pending.inconsistent) CompilationCache.storeBackendState(
                 allocator,
                 init.io,
                 options.source_path,
@@ -2007,6 +2039,7 @@ fn compileNativeOptions(
                 boundary_providers,
                 compilation.packages,
                 compiler.index,
+                observedSources(&compiler, &observations),
             );
         }
         const backend_input = try BackendTransfer.transfer(allocator, .{
@@ -2040,7 +2073,7 @@ fn compileNativeOptions(
         var cache_span = trace.span(.cache_validation);
         defer cache_span.finish();
         const key = if (options.cache)
-            CompilationCache.nativeKey(allocator, init.io, dependency_files, boundary_providers, "compile", native_variant) catch null
+            pending.key(allocator, init.io, dependency_files, boundary_providers, "compile", native_variant, compilationWorkerCount(init.environ_map, dependency_files.len)) catch null
         else
             null;
         if (key) |digest| if (CompilationCache.executableExists(allocator, init.io, digest, executable_kind)) {
