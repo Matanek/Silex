@@ -77,6 +77,7 @@ def verify_parallel_sources(compiler):
             cached = program.read_bytes()
             subprocess.run(cmd + ["--nocache"], check=True, env=env)
             assert cached == program.read_bytes()
+            return report["metrics"]
 
         build(1, "miss", 41)
         build(4, "hit_before_frontend", 41)
@@ -84,7 +85,10 @@ def verify_parallel_sources(compiler):
             stat = file.stat()
             file.write_text(file.read_text().replace(old, new))
             os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            build(4, "miss", result)
+            metrics = build(4, "miss", result)
+            if file == unused:
+                assert metrics["discovery_reused"]
+                assert metrics["input_digests_reused"] == metrics["dependency_files"]
             build(1, "hit_before_frontend", result)
         helper.write_text("public func answer() int { return 43 }\n")
         unused.unlink()
@@ -303,6 +307,8 @@ def main():
             extra_module.write_text("public func number() int { return 2 }\n")
             report = compile_case("changed indexed source invalidates", "miss")
             assert report["metrics"]["discovery_reused"]
+            metrics = report["metrics"]
+            assert metrics["input_digests_reused"] == metrics["dependency_files"] > 0
             extra_module.unlink()
             compile_case("removed module restores prior executable", "hit_after_frontend")
             compile_case("restored discovery now cached", "hit_before_frontend")

@@ -172,6 +172,8 @@ sequential. The trace worker count describes function passes.
 The trace metric `discovery_reused` indicates that a cache lookup supplied
 the current graph to the frontend. `catalog_reads_reused` counts complete
 fragment reads shared with catalog discovery in this invocation.
+`input_digests_reused` counts file digests accepted after frontend checks
+from read-ahead or an unsuccessful executable lookup in this invocation.
 Global transformations, cache publication, emission and linking remain
 sequential barriers. The private
 `SILEX_COMPILATION_WORKERS` benchmark variable can request a count, still

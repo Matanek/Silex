@@ -11,7 +11,7 @@ const Modules = @import("Modules.zig");
 
 // This identity describes the on-disk schema only. Compiler implementation
 // changes are covered automatically by the digest of the running executable.
-pub const format = "silex-cache-v86-discovery";
+pub const format = "silex-cache-v87-inputs";
 const State = struct { files: []const []const u8 };
 
 const generated_cache_roots = [_][]const u8{
@@ -47,13 +47,22 @@ pub fn statistics() Statistics {
 
 const Digest = [Blake3.digest_length]u8;
 
+// Use the same host-selected primitive for streamed file contents, source
+// observations and the bytes consumed by the frontend. The outer key keeps
+// its framing and includes the identity of this compiler executable.
+const ContentHash = if (@import("builtin").cpu.arch == .aarch64 and
+    std.Target.aarch64.featureSetHas(@import("builtin").cpu.features, .sha2))
+    std.crypto.hash.sha2.Sha256
+else
+    Blake3;
+
 pub const Observation = struct {
     path: []const u8,
     digest: Digest,
 
     pub fn init(path: []const u8, source: []const u8) Observation {
         var result: Observation = .{ .path = path, .digest = undefined };
-        Blake3.hash(source, &result.digest, .{});
+        ContentHash.hash(source, &result.digest, .{});
         return result;
     }
 
@@ -245,12 +254,7 @@ const IdentityPart = struct {
     result: ?Digest = null,
 
     fn run(self: *IdentityPart) void {
-        const Hash = if (comptime @import("builtin").cpu.arch == .aarch64 and
-            std.Target.aarch64.featureSetHas(@import("builtin").cpu.features, .sha2))
-            std.crypto.hash.sha2.Sha256
-        else
-            Blake3;
-        var hash = Hash.init(.{});
+        var hash = ContentHash.init(.{});
         var buffer: [64 * 1024]u8 = undefined;
         var offset = self.begin;
         while (offset < self.end) {
@@ -528,7 +532,7 @@ const Capture = struct {
 fn readDigest(io: Io, path: []const u8, limit: u64, capture: ?Capture) !Digest {
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    var hash = Blake3.init(.{});
+    var hash = ContentHash.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;
     while (true) {
@@ -692,6 +696,7 @@ pub const PendingSources = struct {
 
     pub fn verify(self: *PendingSources, files: []const []const u8, units: []const @import("Project/Reexports.zig").Unit) void {
         self.join();
+        self.accepted = false;
         // A borrowed source requires a complete, matching module table.
         // Additional resources follow the table and require a fresh full key.
         self.inconsistent = self.borrowed != 0;
@@ -700,7 +705,7 @@ pub const PendingSources = struct {
         for (units, self.digests) |unit, actual| {
             const source = unit.source orelse continue;
             var expected: Digest = undefined;
-            Blake3.hash(source, &expected, .{});
+            ContentHash.hash(source, &expected, .{});
             if (!std.mem.eql(u8, &actual, &expected)) {
                 self.inconsistent = true;
                 return;
@@ -710,9 +715,27 @@ pub const PendingSources = struct {
         self.accepted = files.len == units.len;
     }
 
+    // A validated graph may still miss the executable, for example after
+    // an edit to an unobserved dependency. Retain the completed reads in
+    // the invocation arena. Only verify() can authorize publication.
+    pub fn lookupKey(self: *PendingSources, allocator: Allocator, io: Io, files: []const []const u8, providers: []const Packages.BoundaryProvider, command: []const u8, variant: []const u8, workers: u16) !Digest {
+        std.debug.assert(self.thread == null and !self.read_ok and !self.accepted);
+        const digests = try allocator.alloc(Digest, files.len);
+        try readFiles(io, files, digests, Workers.selectedCount(files.len, workers), FileLimit, null);
+        const inputs = try inputKey(allocator, io, files, providers, command, variant, workers, FileLimit, digests);
+        self.paths = files;
+        self.digests = digests;
+        self.read_ok = true;
+        return self.withDiscovery(inputs);
+    }
+
     pub fn key(self: *const PendingSources, allocator: Allocator, io: Io, files: []const []const u8, providers: []const Packages.BoundaryProvider, command: []const u8, variant: []const u8, workers: u16) !Digest {
         if (self.inconsistent) return error.SourceChanged;
         const inputs = try inputKey(allocator, io, files, providers, command, variant, workers, FileLimit, if (self.accepted) self.digests else null);
+        return self.withDiscovery(inputs);
+    }
+
+    fn withDiscovery(self: *const PendingSources, inputs: Digest) Digest {
         // A changed package mapping may preserve every path and source byte.
         const discovery = self.discovery_digest orelse return inputs;
         return artifactKey("discovered-executable", &.{ &discovery, &inputs });
@@ -1249,6 +1272,31 @@ test "output parent accepts an existing symbolic link to a directory" {
     opened.close(std.testing.io);
 }
 
+test "cache key observations agree with streamed contents across buffer boundaries" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const a = std.testing.allocator;
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &dir.sub_path, "Input.sx" });
+    defer a.free(path);
+    const block = 64 * 1024;
+    const bytes = try a.alloc(u8, 2 * block + 1);
+    defer a.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @truncate(i);
+    for ([_]usize{ 0, 1, block - 1, block, block + 1, 2 * block + 1 }) |size| {
+        const source = bytes[0..size];
+        try dir.dir.writeFile(io, .{ .sub_path = "Input.sx", .data = source });
+        const observed = Observation.init(path, source);
+        try std.testing.expect(observed.unchanged(io));
+        try std.testing.expectEqual(observed.digest, try fileDigest(io, path, size));
+        if (size == 0) continue;
+        try std.testing.expectError(error.StreamTooLong, fileDigest(io, path, size - 1));
+        source[size - 1] ^= 1;
+        try dir.dir.writeFile(io, .{ .sub_path = "Input.sx", .data = source });
+        try std.testing.expect(!observed.unchanged(io));
+    }
+}
+
 test "backend cache key validation preserves every input across worker counts" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1307,6 +1355,39 @@ test "cache key read ahead must match both the current index and observed source
     other[0] = "Other.sx";
     moved.verify(&other, units);
     try std.testing.expect(!moved.accepted and !moved.inconsistent);
+}
+
+test "cache key lookup reads require fresh frontend agreement before publication" {
+    const Unit = @import("Project/Reexports.zig").Unit;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &dir.sub_path, "Main.sx" });
+    try dir.dir.writeFile(io, .{ .sub_path = "Main.sx", .data = "first" });
+    const files = [_][]const u8{path};
+    var units = [_]Unit{.{}};
+    units[0].source = "first";
+    var job: PendingSources = .{};
+    const lookup = try job.lookupKey(a, io, &files, &.{}, "compile", "release", 4);
+    try std.testing.expect(job.read_ok and !job.accepted);
+    try std.testing.expectEqual(try backendKey(a, io, &files, &.{}, "compile", "release"), lookup);
+    job.verify(&files, &units);
+    try std.testing.expect(job.accepted);
+    try std.testing.expectEqual(lookup, try job.key(a, io, &files, &.{}, "compile", "release", 1));
+    job.verify(&.{ path, "asset.bin" }, &units);
+    try std.testing.expect(!job.accepted);
+    job.verify(&.{"Other.sx"}, &units);
+    try std.testing.expect(!job.accepted);
+    units[0].source = "other";
+    job.verify(&files, &units);
+    try std.testing.expectError(error.SourceChanged, job.key(a, io, &files, &.{}, "compile", "release", 1));
+    try dir.dir.deleteFile(io, "Main.sx");
+    var missing: PendingSources = .{};
+    try std.testing.expectError(error.FileNotFound, missing.lookupKey(a, io, &files, &.{}, "compile", "release", 4));
+    try std.testing.expect(!missing.read_ok and !missing.accepted);
 }
 
 test "cache key compiler identity covers all four ranges and the uneven tail" {

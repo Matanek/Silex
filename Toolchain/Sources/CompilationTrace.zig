@@ -61,6 +61,7 @@ pub const Metrics = struct {
     packages: usize = 0,
     discovered_modules: usize = 0,
     discovery_reused: bool = false,
+    input_digests_reused: usize = 0,
     catalog_reads_reused: usize = 0,
     loaded_modules: usize = 0,
     parsed_modules: usize = 0,

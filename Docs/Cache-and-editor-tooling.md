@@ -37,8 +37,17 @@ The executable key includes a structural fingerprint of the ordered graph
 and index, including unavailable modules. Changing the graph can invalidate
 an executable even when all active file bytes and paths remain identical.
 Each key computation reads each ancestor manifest once and folds its path
-and content digest at every occurrence. The private v86 format requires
-an initial rebuild.
+and content digest at every occurrence. The private v87 format requires
+an initial rebuild. Compiler builds targeting ARM64 hosts with SHA-2
+instructions use SHA-256 for file contents and observations. Other builds
+use BLAKE3. The host compiler determines the algorithm for every target.
+
+When lookup validates the graph but misses the executable, the CLI retains
+the input digests from that lookup until the frontend completes. Publication
+requires matching ordered paths and matching bytes for every loaded source.
+A conflicting read prevents publication. Additional resources or a different
+file list require a fresh key. Manifests and boundary providers still enter
+the key computed after analysis.
 
 After a sampled edit, readers prioritize module fragments while the frontend
 resolves the current graph. A 2 MiB buffer shared across the readers can

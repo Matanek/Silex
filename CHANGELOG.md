@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- After a cache miss, the compiler can reuse file digests verified during the same invocation. ARM64 hosts with SHA-2 instructions also accelerate these checks. The new cache format requires one initial rebuild.
 - On hosts with at least five CPU cores, cached builds can resolve packages while reading the compiler executable. Read-ahead prioritizes catalog fragments while retaining all input checks.
 - After a cache miss, the compiler reuses the package and module graph verified in the same invocation. It shares eligible catalog reads and includes the graph in the executable key even when active files are unchanged. An edit that preserves the dependency list no longer rewrites that list in the cache.
 - The compiler skips redundant checks when package variant directories are absent. It scans module roots and reads catalog sources in parallel on large projects while preserving diagnostic order.

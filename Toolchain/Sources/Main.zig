@@ -1612,6 +1612,7 @@ fn publishFrontend(
         null;
     pending.verify(compilation.files, compiler.units);
     if (pending.inconsistent) return;
+    if (compiler.trace) |trace| trace.metrics.input_digests_reused = if (pending.accepted) pending.digests.len else 0;
     if (ir) |prepared| prepared.publish(allocator, io, source_path, target_name);
     if (state) |payload| CompilationCache.storeBackendState(allocator, io, source_path, target_name, backend, payload);
 }
@@ -1745,7 +1746,7 @@ fn compileLlvmOptions(
         var cache_span = trace.span(.cache_validation);
         defer cache_span.finish();
         if (validatedBackendState(init, allocator, options, target, "llvm", &pending)) |state| {
-            const key = pending.key(allocator, init.io, state.files, state.providers, "llvm-compile-v1", variant, compilationWorkerCount(init.environ_map, state.files.len)) catch null;
+            const key = pending.lookupKey(allocator, init.io, state.files, state.providers, "llvm-compile-v1", variant, compilationWorkerCount(init.environ_map, state.files.len)) catch null;
             if (key) |digest| if (CompilationCache.executableExists(allocator, init.io, digest, executable_kind)) {
                 progress.stage(.cache);
                 var output_span = trace.span(.output_write);
@@ -1988,7 +1989,7 @@ fn compileNativeOptions(
         var cache_span = trace.span(.cache_validation);
         defer cache_span.finish();
         if (options.cache) if (validatedBackendState(init, allocator, options, target, "native", &pending)) |state| {
-            const digest = pending.key(
+            const digest = pending.lookupKey(
                 allocator,
                 init.io,
                 state.files,
