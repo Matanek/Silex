@@ -329,6 +329,7 @@ test "native cache and startup verifiers retain quick and target evidence" {
     for ([_][]const u8{
         "Toolchain/Tools/VerifyCacheProcess.py",
         "Toolchain/Tools/VerifyCacheRetention.py",
+        "Toolchain/Tools/VerifyCliCache.py",
         "Toolchain/Tools/VerifyWindowsStartup.py",
     }) |path| {
         const selection = try plan(arena.allocator(), manifest, &.{path});
