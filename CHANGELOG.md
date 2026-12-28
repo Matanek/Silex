@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- Native and LLVM cache keys read each shared ancestor package manifest once per key while preserving the original hash input order.
 - `silex publish` releases compilation memory after each source file. When preparing large packages, it retains only the resource paths needed for publication.
 
 ## [0.49.0] - 2026-12-27

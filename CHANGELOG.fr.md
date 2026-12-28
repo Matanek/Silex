@@ -8,6 +8,7 @@ Cet historique éditorial commence à la version 0.44.1.
 
 ## [Unreleased]
 
+- Pour calculer une clé de cache native ou LLVM, le compilateur lit une seule fois chaque manifeste de package partagé et conserve l’ordre des données hachées.
 - `silex publish` libère la mémoire de compilation après chaque fichier source. La préparation des gros packages conserve uniquement les chemins des ressources nécessaires à la publication.
 
 ## [0.49.0] - 2026-12-27

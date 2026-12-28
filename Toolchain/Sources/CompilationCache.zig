@@ -403,6 +403,8 @@ pub fn key(
     updateCompilerIdentity(&hasher);
     hasher.update(command);
     hasher.update(variant);
+    var manifests = ManifestReads{ .allocator = allocator, .io = io };
+    defer manifests.deinit();
     for (paths) |path| {
         hasher.update(path);
         // Backend cache keys also cover boundary archives. SDL3 alone is larger
@@ -411,7 +413,7 @@ pub fn key(
         const source = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(512 * 1024 * 1024));
         defer allocator.free(source);
         hasher.update(source);
-        hashAncestorManifests(allocator, io, &hasher, path);
+        try manifests.hashAncestors(&hasher, path);
     }
     var digest: [Blake3.digest_length]u8 = undefined;
     hasher.final(&digest);
@@ -444,12 +446,14 @@ pub fn backendKey(
     updateCompilerIdentity(&hasher);
     hasher.update(command);
     hasher.update(variant);
+    var manifests = ManifestReads{ .allocator = allocator, .io = io };
+    defer manifests.deinit();
     for (paths) |path| {
         hasher.update(path);
         const source = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(128 * 1024 * 1024));
         defer allocator.free(source);
         hasher.update(source);
-        hashAncestorManifests(allocator, io, &hasher, path);
+        try manifests.hashAncestors(&hasher, path);
     }
     for (providers) |provider| {
         hasher.update(provider.name);
@@ -552,32 +556,60 @@ fn entryKey(
     return key(allocator, io, files, command, variant);
 }
 
-fn hashAncestorManifests(allocator: Allocator, io: Io, hasher: *Blake3, source_path: []const u8) void {
-    var directory = std.fs.path.dirname(source_path);
-    var depth: usize = 0;
-    while (directory) |current| : (depth += 1) {
-        if (depth == 64) break;
-        const manifest = std.fs.path.join(allocator, &.{ current, "Package.json" }) catch break;
-        const contents = Io.Dir.cwd().readFileAlloc(io, manifest, allocator, .limited(1024 * 1024)) catch {
-            allocator.free(manifest);
+// A single key may cover hundreds of files sharing the same directories.
+// Borrow directory slices from the input paths only for this key. Replay the
+// exact path and bytes at each occurrence, including the final cwd manifest.
+const ManifestReads = struct {
+    const Manifest = struct { path: []const u8, contents: []const u8 };
+
+    allocator: Allocator,
+    io: Io,
+    entries: std.StringHashMapUnmanaged(?Manifest) = .empty,
+
+    fn deinit(self: *ManifestReads) void {
+        var values = self.entries.valueIterator();
+        while (values.next()) |slot| {
+            if (slot.*) |manifest| {
+                self.allocator.free(manifest.path);
+                self.allocator.free(manifest.contents);
+            }
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    fn hashAncestors(self: *ManifestReads, hasher: *Blake3, source_path: []const u8) !void {
+        var directory = std.fs.path.dirname(source_path);
+        var depth: usize = 0;
+        while (directory) |current| : (depth += 1) {
+            if (depth == 64) break;
+            try self.hashDirectory(hasher, current);
             const parent = std.fs.path.dirname(current);
             if (parent == null or std.mem.eql(u8, parent.?, current)) break;
             directory = parent;
-            continue;
-        };
-        hasher.update(manifest);
-        hasher.update(contents);
-        allocator.free(manifest);
-        allocator.free(contents);
-        const parent = std.fs.path.dirname(current);
-        if (parent == null or std.mem.eql(u8, parent.?, current)) break;
-        directory = parent;
+        }
+        try self.hashDirectory(hasher, "");
     }
-    const root_manifest = Io.Dir.cwd().readFileAlloc(io, "Package.json", allocator, .limited(1024 * 1024)) catch return;
-    defer allocator.free(root_manifest);
-    hasher.update("Package.json");
-    hasher.update(root_manifest);
-}
+
+    fn hashDirectory(self: *ManifestReads, hasher: *Blake3, directory: []const u8) !void {
+        const entry = try self.entries.getOrPut(self.allocator, directory);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = null;
+            const path = try std.fs.path.join(self.allocator, &.{ directory, "Package.json" });
+            const contents = Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(1024 * 1024)) catch |err| {
+                self.allocator.free(path);
+                // Keep the existing best-effort treatment of unreadable
+                // manifests, but retry transient failures on the next visit.
+                if (err != error.FileNotFound) _ = self.entries.remove(directory);
+                return;
+            };
+            entry.value_ptr.* = .{ .path = path, .contents = contents };
+        }
+        if (entry.value_ptr.*) |manifest| {
+            hasher.update(manifest.path);
+            hasher.update(manifest.contents);
+        }
+    }
+};
 
 pub fn load(allocator: Allocator, io: Io, digest: [Blake3.digest_length]u8, kind: []const u8) ?[]const u8 {
     return loadAt(allocator, io, ".silex/cache/v4", digest, kind);
@@ -652,6 +684,51 @@ fn entryPathAt(
 
 fn lessThan(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.lessThan(u8, left, right);
+}
+
+test "manifest reads replay each occurrence and expire between keys" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &temporary.sub_path });
+    defer allocator.free(root);
+    const path = try std.fs.path.join(allocator, &.{ root, "Package.json" });
+    defer allocator.free(path);
+    const first = try std.fs.path.join(allocator, &.{ root, "a" });
+    defer allocator.free(first);
+    const second = try std.fs.path.join(allocator, &.{ root, "b" });
+    defer allocator.free(second);
+    try temporary.dir.writeFile(io, .{ .sub_path = "a", .data = "first" });
+    try temporary.dir.writeFile(io, .{ .sub_path = "b", .data = "second" });
+    const files = &.{ first, second };
+    const absent = try key(allocator, io, files, "compile", "release");
+    try temporary.dir.writeFile(io, .{ .sub_path = "Package.json", .data = "one" });
+    const present = try key(allocator, io, files, "compile", "release");
+    try std.testing.expect(!std.mem.eql(u8, &absent, &present));
+    try std.testing.expectEqual(present, try backendKey(allocator, io, files, &.{}, "compile", "release"));
+
+    var reads = ManifestReads{ .allocator = allocator, .io = io };
+    defer reads.deinit();
+    var actual = Blake3.init(.{});
+    var expected = Blake3.init(.{});
+    for (0..2) |_| {
+        try reads.hashDirectory(&actual, root);
+        expected.update(path);
+        expected.update("one");
+    }
+    try std.testing.expectEqual(1, reads.entries.count());
+    var a: [Blake3.digest_length]u8 = undefined;
+    var b: [Blake3.digest_length]u8 = undefined;
+    actual.final(&a);
+    expected.final(&b);
+    try std.testing.expectEqual(a, b);
+
+    try temporary.dir.writeFile(io, .{ .sub_path = "Package.json", .data = "two" });
+    const changed = try backendKey(allocator, io, files, &.{}, "compile", "release");
+    try std.testing.expect(!std.mem.eql(u8, &present, &changed));
+    try temporary.dir.deleteFile(io, "Package.json");
+    try std.testing.expectEqual(absent, try key(allocator, io, files, "compile", "release"));
 }
 
 test "cache key depends on command variant paths and exact contents" {
