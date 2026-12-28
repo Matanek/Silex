@@ -95,6 +95,8 @@ fn memberGeographicScope(member: anytype, container: Ast.Structure) GeographicSc
     return geographicScope(member);
 }
 
+const PendingSources = @import("CompilationCache.zig").PendingSources;
+
 pub const Compiler = struct {
     allocator: Allocator,
     io: Io,
@@ -159,13 +161,17 @@ pub const Compiler = struct {
     }
 
     pub fn compile(self: *Compiler, input_path: []const u8) Error!Compilation {
+        return self.compileWithDiscovery(input_path, null);
+    }
+
+    pub fn compileWithDiscovery(self: *Compiler, input_path: []const u8, pending: ?*PendingSources) Error!Compilation {
         self.include_tests = false;
-        return self.compileConfigured(input_path);
+        return self.compileConfigured(input_path, pending);
     }
 
     pub fn compileTests(self: *Compiler, input_path: []const u8) Error!Compilation {
         self.include_tests = true;
-        return self.compileConfigured(input_path);
+        return self.compileConfigured(input_path, null);
     }
 
     pub fn restrictUserPackages(self: *Compiler, allowlist: []const u8) void {
@@ -176,7 +182,7 @@ pub const Compiler = struct {
         return if (self.diagnostic) |diagnostic| diagnostic.message else null;
     }
 
-    fn compileConfigured(self: *Compiler, input_path: []const u8) Error!Compilation {
+    fn compileConfigured(self: *Compiler, input_path: []const u8, pending: ?*PendingSources) Error!Compilation {
         self.diagnostic = null;
         self.parsed_modules = 0;
         self.indexed_declarations = 0;
@@ -185,7 +191,11 @@ pub const Compiler = struct {
             return self.fail(.{ .offset = 0, .line = 1, .column = 1 }, "input must be a .sx source file");
         }
 
-        {
+        const current = if (pending) |job| job.discovery else null;
+        if (current) |discovery| {
+            self.packages = discovery.graph;
+            if (self.trace) |trace| trace.metrics.discovery_reused = true;
+        } else {
             var span = self.traceSpan(.package_resolution);
             defer span.finish();
             const root_path = try Paths.findRoot(self.allocator, self.io, input_path);
@@ -204,7 +214,7 @@ pub const Compiler = struct {
         {
             var span = self.traceSpan(.module_discovery);
             defer span.finish();
-            self.index = Lookup.discoverProviders(self, input_path) catch |err| switch (err) {
+            self.index = if (current) |discovery| discovery.index else Lookup.discoverProviders(self, input_path) catch |err| switch (err) {
                 error.DuplicateModule => return self.fail(
                     .{ .offset = 0, .line = 1, .column = 1 },
                     "multiple source files provide the same module",
@@ -219,7 +229,10 @@ pub const Compiler = struct {
             self.units = try self.allocator.alloc(Unit, self.index.providers.len);
             @memset(self.units, .{});
             try Fragments.install(self.allocator, self.index, self.units);
-            try Loading.discoverCatalogContributions(self);
+            try Loading.discoverCatalogContributions(self, pending);
+            if (self.trace) |trace| if (pending) |job| {
+                trace.metrics.catalog_reads_reused = job.borrowed;
+            };
             const files = try self.allocator.alloc([]const u8, self.index.providers.len);
             for (self.index.providers, 0..) |provider, file| files[file] = provider.path;
             self.files = files;

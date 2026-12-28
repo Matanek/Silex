@@ -167,6 +167,9 @@ roots in parallel from eight roots onward. Catalog reads can run in parallel
 from sixteen eligible files onward. The compiler consumes both sets of results
 in graph or provider order, including errors. Parsing and merging remain
 sequential. The trace worker count describes function passes.
+The trace metric `discovery_reused` indicates that a cache lookup supplied
+the current graph to the frontend. `catalog_reads_reused` counts complete
+fragment reads shared with catalog discovery in this invocation.
 Global transformations, cache publication, emission and linking remain
 sequential barriers. The private
 `SILEX_COMPILATION_WORKERS` benchmark variable can request a count, still

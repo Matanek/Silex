@@ -114,6 +114,7 @@ const CatalogInput = struct {
     module: usize,
     path: []const u8,
     source: anyerror![]const u8 = undefined,
+    cached: ?[]const u8,
 };
 
 const CatalogReader = struct {
@@ -127,19 +128,24 @@ const CatalogReader = struct {
             const i = self.cursor.fetchAdd(1, .monotonic);
             if (i >= self.inputs.len) return;
             const input = &self.inputs[i];
-            input.source = std.Io.Dir.cwd().readFileAlloc(self.io, input.path, self.allocator, .limited(1024 * 1024));
+            input.source = input.cached orelse std.Io.Dir.cwd().readFileAlloc(self.io, input.path, self.allocator, .limited(1024 * 1024));
         }
     }
 };
 
-pub fn discoverCatalogContributions(self: anytype) !void {
+pub fn discoverCatalogContributions(self: anytype, pending: ?*CompilationCache.PendingSources) !void {
     const Workers = @import("../Workers.zig");
+    const reuse = if (pending) |job| job.matchesIndex(self.index) else false;
     var inputs: std.ArrayList(CatalogInput) = .empty;
     for (self.index.providers, 0..) |provider, module| {
         if (provider.origin != .portable) continue;
         const package_name = self.packages.packages[provider.owner].name orelse continue;
         if (!std.mem.eql(u8, provider.name, package_name)) continue;
-        try inputs.append(self.allocator, .{ .module = module, .path = provider.path });
+        try inputs.append(self.allocator, .{
+            .module = module,
+            .path = provider.path,
+            .cached = if (reuse) pending.?.catalogSource(module, provider.path) else null,
+        });
     }
     const count = @max(1, @min(Workers.max_count, self.discovery_workers, inputs.items.len / 8));
     var cursor = std.atomic.Value(usize).init(0);

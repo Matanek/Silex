@@ -8,6 +8,17 @@ const StaticMembers = @import("../Semantic/StaticMembers.zig");
 const Blake3 = std.crypto.hash.Blake3;
 pub const Digest = [Blake3.digest_length]u8;
 
+/// Discovery covers the complete ordered graph and index. No syntax tree
+/// or project body exclusions apply at this level.
+pub fn discovery(graph: @import("../Packages.zig").Graph, index: Modules.Index) Digest {
+    var fingerprint: Fingerprint = .{ .providers = &.{} };
+    fingerprint.add(graph);
+    fingerprint.add(index);
+    var digest: Digest = undefined;
+    fingerprint.hash.final(&digest);
+    return digest;
+}
+
 pub fn compute(compiler: anytype, program: Ast.Program) Digest {
     var fingerprint: Fingerprint = .{ .providers = compiler.index.providers };
     // Keep the composed graph, including layouts, defaults, witnesses and

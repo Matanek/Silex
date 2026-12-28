@@ -8,6 +8,7 @@ This editorial history starts with version 0.44.1.
 
 ## [Unreleased]
 
+- After a cache miss, the compiler reuses the package and module graph verified in the same invocation. It shares eligible catalog reads and includes the graph in the executable key even when active files are unchanged. An edit that preserves the dependency list no longer rewrites that list in the cache.
 - The compiler skips redundant checks when package variant directories are absent. It scans module roots and reads catalog sources in parallel on large projects while preserving diagnostic order.
 - Incremental builds detect edited sources earlier and read large sets of cache inputs in parallel. The compiler still checks every indexed file before reusing an executable. The new cache format requires one initial rebuild.
 - During catalog discovery, the compiler skips lexical analysis of sources that cannot contain the `contribute` keyword.

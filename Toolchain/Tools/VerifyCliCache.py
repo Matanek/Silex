@@ -108,7 +108,8 @@ def verify_parallel_discovery(compiler):
             module.mkdir(parents=True)
             (links / f"{name}.json").write_text(json.dumps({"path": str(package)}))
             (package / "Package.json").write_text(json.dumps({"name": name, "version": "1.0.0"}))
-            for part in range(2):
+            # Reach the read-ahead threshold with real catalog fragments.
+            for part in range(16):
                 (module / f"@Part{part}.sx").write_text("")
         helper = root / "P00" / "Module" / "@Part0.sx"
         trace, program = root / "trace.json", root / "program"
@@ -128,6 +129,13 @@ def verify_parallel_discovery(compiler):
         assert build(4, "miss", b"73") == build(1, "hit_before_frontend", b"73")
         helper.write_text("public func answer() int { return 74 }\n")
         assert build(1, "miss", b"74") == build(4, "hit_before_frontend", b"74")
+        helper.write_text("public func answer() int { return 75 }\n")
+        source.write_text(source.read_text() + "\n")
+        edited = build(4, "miss", b"75")
+        assert edited == build(1, "hit_before_frontend", b"75")
+        subprocess.run(cmd + ["--nocache"], check=True, env=env)
+        assert edited == program.read_bytes()
+        source.write_text(source.read_text() + "\n")
         for line, package in enumerate(("P02", "P10"), start=1):
             (root / package / "Module" / "@Part1.sx").write_text("\n" * line + "contribute {\n")
         errors = []
@@ -261,12 +269,25 @@ def main():
             link.write_text(json.dumps({"path": str(Path(packages) / "Second")}))
             value = 62
             compile_case("LLVM state survives native relink", "hit_before_frontend")
+            # The active paths and their bytes stay identical. Only the
+            # unavailable-module set in the live package graph changes.
+            inactive = Path(packages) / "Second" / "Platform" / "Other" / "Module"
+            inactive.mkdir(parents=True)
+            hidden = inactive / "Hidden.sx"
+            hidden.write_text("public func number() int { return 7 }\n")
+            report = compile_case("changed discovery with identical active files", "miss")
+            assert report["metrics"]["discovery_reused"]
+            hidden.unlink()
+            report = compile_case("restored graph selects prior executable", "hit_after_frontend")
+            assert report["metrics"]["discovery_reused"]
             extra_module = Path(packages) / "Second" / "Module" / "Extra.sx"
             extra_module.write_text("public func number() int { return 1 }\n")
-            compile_case("added module invalidates discovery", "miss")
+            report = compile_case("added module invalidates discovery", "miss")
+            assert report["metrics"]["discovery_reused"]
             compile_case("added module now cached", "hit_before_frontend")
             extra_module.write_text("public func number() int { return 2 }\n")
-            compile_case("changed indexed source invalidates", "miss")
+            report = compile_case("changed indexed source invalidates", "miss")
+            assert report["metrics"]["discovery_reused"]
             extra_module.unlink()
             compile_case("removed module restores prior executable", "hit_after_frontend")
             compile_case("restored discovery now cached", "hit_before_frontend")

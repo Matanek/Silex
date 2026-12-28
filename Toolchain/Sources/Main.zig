@@ -1585,6 +1585,36 @@ fn observedSources(compiler: *const Project.Compiler, storage: []CompilationCach
     return storage[0..count];
 }
 
+fn publishFrontend(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    source_path: []const u8,
+    target_name: []const u8,
+    backend: []const u8,
+    compiler: *const Project.Compiler,
+    compilation: *const Project.Compilation,
+    providers: []const Packages.BoundaryProvider,
+    pending: *CompilationCache.PendingSources,
+) void {
+    const discovery = pending.discovery_digest orelse CompilationCache.discoveryKey(compilation.packages, compiler.index);
+    pending.discovery_digest = discovery;
+    var observations: [8]CompilationCache.Observation = undefined;
+    const state = std.json.Stringify.valueAlloc(allocator, CompilationCache.BackendState{
+        .files = compilation.files,
+        .providers = providers,
+        .discovery = discovery,
+        .observations = observedSources(compiler, &observations),
+    }, .{}) catch null;
+    const ir = if (compilation.boundaries.len == 0)
+        CompilationCache.PreparedIr.init(allocator, compilation.cache_files, compilation.ir)
+    else
+        null;
+    pending.verify(compilation.files, compiler.units);
+    if (pending.inconsistent) return;
+    if (ir) |prepared| prepared.publish(allocator, io, source_path, target_name);
+    if (state) |payload| CompilationCache.storeBackendState(allocator, io, source_path, target_name, backend, payload);
+}
+
 fn validatedBackendState(
     init: std.process.Init,
     allocator: std.mem.Allocator,
@@ -1613,7 +1643,11 @@ fn validatedBackendState(
     compiler.packages = graph;
     compiler.discovery_workers = compilationWorkerCount(init.environ_map, Lower.parallel_function_threshold);
     const index = ProjectLookup.discoverProviders(&compiler, options.source_path) catch return null;
-    const digest = CompilationCache.discoveryKey(allocator, graph, index) catch return null;
+    // A miss still leaves a freshly resolved graph for this frontend. Never
+    // reuse the previous invocation's discovery to authorize a hit.
+    pending.discovery = .{ .graph = graph, .index = index };
+    const digest = CompilationCache.discoveryKey(graph, index);
+    pending.discovery_digest = digest;
     if (!std.mem.eql(u8, &state.discovery, &digest)) return null;
     return state;
 }
@@ -1675,7 +1709,7 @@ fn compileLlvmOptions(
         var cache_span = trace.span(.cache_validation);
         defer cache_span.finish();
         if (validatedBackendState(init, allocator, options, target, "llvm", &pending)) |state| {
-            const key = CompilationCache.backendKeyWithWorkers(allocator, init.io, state.files, state.providers, "llvm-compile-v1", variant, compilationWorkerCount(init.environ_map, state.files.len)) catch null;
+            const key = pending.key(allocator, init.io, state.files, state.providers, "llvm-compile-v1", variant, compilationWorkerCount(init.environ_map, state.files.len)) catch null;
             if (key) |digest| if (CompilationCache.executableExists(allocator, init.io, digest, executable_kind)) {
                 progress.stage(.cache);
                 var output_span = trace.span(.output_write);
@@ -1711,7 +1745,7 @@ fn compileLlvmOptions(
     const compilation = compilation: {
         var frontend_span = trace.span(.frontend_total);
         defer frontend_span.finish();
-        break :compilation compiler.compile(options.source_path) catch |err| switch (err) {
+        break :compilation compiler.compileWithDiscovery(options.source_path, &pending) catch |err| switch (err) {
             error.InvalidSource => {
                 printSourceDiagnostic(compiler, options.source_path);
                 return 1;
@@ -1739,34 +1773,11 @@ fn compileLlvmOptions(
     trace.metrics.boundaries = compilation.boundaries.len;
     trace.metrics.boundary_providers = boundary_providers.len;
     trace.metrics.dependency_files = compilation.files.len;
-    pending.verify(compilation.files, compiler.units);
-    if (options.cache and !pending.inconsistent and compilation.boundaries.len == 0) {
+    if (options.cache) {
         var cache_span = trace.span(.cache_update);
         defer cache_span.finish();
-        CompilationCache.storeIr(
-            allocator,
-            init.io,
-            options.source_path,
-            target.name(),
-            compilation.cache_files,
-            compilation.ir,
-        );
+        publishFrontend(allocator, init.io, options.source_path, target.name(), "llvm", &compiler, &compilation, boundary_providers, &pending);
     }
-
-    var observations: [8]CompilationCache.Observation = undefined;
-    if (options.cache and !pending.inconsistent) CompilationCache.storeBackendState(
-        allocator,
-        init.io,
-        options.source_path,
-        target.name(),
-        "llvm",
-        compilation.files,
-        boundary_providers,
-        compilation.packages,
-        compiler.index,
-        observedSources(&compiler, &observations),
-    );
-
     const backend_input = try BackendTransfer.transfer(allocator, .{
         .ir = compilation.ir,
         .boundaries = compilation.boundaries,
@@ -1940,7 +1951,7 @@ fn compileNativeOptions(
         var cache_span = trace.span(.cache_validation);
         defer cache_span.finish();
         if (options.cache) if (validatedBackendState(init, allocator, options, target, "native", &pending)) |state| {
-            const digest = CompilationCache.backendKeyWithWorkers(
+            const digest = pending.key(
                 allocator,
                 init.io,
                 state.files,
@@ -1996,7 +2007,7 @@ fn compileNativeOptions(
         const compilation = compilation: {
             var frontend_span = trace.span(.frontend_total);
             defer frontend_span.finish();
-            break :compilation compiler.compile(options.source_path) catch |err| switch (err) {
+            break :compilation compiler.compileWithDiscovery(options.source_path, &pending) catch |err| switch (err) {
                 error.InvalidSource => {
                     printSourceDiagnostic(compiler, options.source_path);
                     return 1;
@@ -2024,26 +2035,10 @@ fn compileNativeOptions(
         trace.metrics.boundaries = boundaries.len;
         trace.metrics.boundary_providers = boundary_providers.len;
         trace.metrics.dependency_files = dependency_files.len;
-        {
+        if (options.cache) {
             var cache_span = trace.span(.cache_update);
             defer cache_span.finish();
-            pending.verify(compilation.files, compiler.units);
-            if (options.cache and !pending.inconsistent and boundaries.len == 0) {
-                CompilationCache.storeIr(allocator, init.io, options.source_path, target.name(), compilation.cache_files, compilation.ir);
-            }
-            var observations: [8]CompilationCache.Observation = undefined;
-            if (options.cache and !pending.inconsistent) CompilationCache.storeBackendState(
-                allocator,
-                init.io,
-                options.source_path,
-                target.name(),
-                "native",
-                compilation.files,
-                boundary_providers,
-                compilation.packages,
-                compiler.index,
-                observedSources(&compiler, &observations),
-            );
+            publishFrontend(allocator, init.io, options.source_path, target.name(), "native", &compiler, &compilation, boundary_providers, &pending);
         }
         const backend_input = try BackendTransfer.transfer(allocator, .{
             .ir = compilation.ir,

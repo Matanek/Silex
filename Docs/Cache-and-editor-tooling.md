@@ -24,13 +24,31 @@ read in four fixed ranges, including any final partial range. Its identity
 is the same for every worker count. The changed private format invalidates
 older generations.
 
-After a sampled edit, a source-only index can be read concurrently with the
-frontend. The compiler joins this work even on an error. Reuse of the reads
-requires identical ordered paths, no extra resources, and agreement with
-the contents observed by the current frontend. An index change, missing
-file or failed read discards the speculative work. Conflicting source bytes
-prevent publishing the entry IR, backend state or executable for this build.
-Manifest and boundary checks still use the current build inputs.
+When an executable lookup resolves the package graph and module index,
+the frontend can reuse these live results on a miss in the same invocation.
+The executable key includes a structural fingerprint of the ordered graph
+and index, including unavailable modules. Changing the graph can invalidate
+an executable even when all active file bytes and paths remain identical.
+Each key computation reads each ancestor manifest once and folds its path
+and content digest at every occurrence. The private v86 format requires
+an initial rebuild.
+
+After a sampled edit, readers prioritize module fragments while the frontend
+resolves the current graph. A 2 MiB buffer shared across the readers can
+retain complete fragments smaller than 64 KiB. Catalog discovery may borrow
+a ready fragment when the full ordered module paths match. Otherwise the
+frontend reads the file normally. The compiler joins the readers on every
+exit and compares observed sources with the corresponding file digests.
+An incomplete scan after borrowing a fragment or conflicting bytes prevents
+publishing entry IR, backend state and the executable. Additional resources
+require a fresh key covering every input. Manifest and boundary checks
+continue to use current build inputs.
+
+The CLI can serialize the backend state and portable IR while readers are
+running. It waits for verification before publishing any of these entries.
+An existing frontend dependency list is refreshed in place only if its cache
+header and entire payload match. A missing, different or corrupt list is
+replaced atomically. Executable publication still copies the output file.
 
 The semantic package cache fingerprints the composed and specialized AST.
 Ordinary project function bodies that cannot be evaluated at compile time

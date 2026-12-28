@@ -11,7 +11,7 @@ const Modules = @import("Modules.zig");
 
 // This identity describes the on-disk schema only. Compiler implementation
 // changes are covered automatically by the digest of the running executable.
-pub const format = "silex-cache-v85-file-digests";
+pub const format = "silex-cache-v86-discovery";
 const State = struct { files: []const []const u8 };
 
 const generated_cache_roots = [_][]const u8{
@@ -351,20 +351,49 @@ pub fn loadIr(allocator: Allocator, io: Io, source_path: []const u8, target_name
 }
 
 pub fn storeIr(allocator: Allocator, io: Io, source_path: []const u8, target_name: []const u8, files: []const []const u8, program: Ir.Program) void {
-    const digest = entryKey(allocator, io, files, "frontend", source_path, target_name) catch return;
-    const payload = std.json.Stringify.valueAlloc(allocator, program, .{}) catch return;
-    store(allocator, io, digest, "ir-json", payload);
-    const state_payload = std.json.Stringify.valueAlloc(allocator, State{ .files = files }, .{}) catch return;
-    store(allocator, io, artifactKey("frontend-state", &.{ source_path, target_name }), "state", state_payload);
+    const prepared = PreparedIr.init(allocator, files, program) orelse return;
+    prepared.publish(allocator, io, source_path, target_name);
 }
 
-pub fn discoveryKey(allocator: Allocator, graph: Packages.Graph, index: Modules.Index) ![Blake3.digest_length]u8 {
-    const payload = try std.json.Stringify.valueAlloc(allocator, .{ .packages = graph, .modules = index }, .{});
-    defer allocator.free(payload);
-    var digest: [Blake3.digest_length]u8 = undefined;
-    Blake3.hash(payload, &digest, .{});
-    return digest;
+// Serialization is independent of the file readers. Leave key validation and
+// every observable write until those readers have finished successfully.
+pub const PreparedIr = struct {
+    files: []const []const u8,
+    payload: []const u8,
+    state: []const u8,
+
+    pub fn init(allocator: Allocator, files: []const []const u8, program: Ir.Program) ?PreparedIr {
+        return .{
+            .files = files,
+            .payload = std.json.Stringify.valueAlloc(allocator, program, .{}) catch return null,
+            .state = std.json.Stringify.valueAlloc(allocator, State{ .files = files }, .{}) catch return null,
+        };
+    }
+
+    pub fn publish(self: PreparedIr, allocator: Allocator, io: Io, source_path: []const u8, target_name: []const u8) void {
+        const digest = entryKey(allocator, io, self.files, "frontend", source_path, target_name) catch return;
+        store(allocator, io, digest, "ir-json", self.payload);
+        const key_digest = artifactKey("frontend-state", &.{ source_path, target_name });
+        publishDependencyList(allocator, io, ".silex/cache/v4", key_digest, self.state);
+    }
+};
+
+// A body edit usually leaves the dependency list unchanged. A load refreshes
+// retention, and a corrupt or different list is replaced atomically.
+fn publishDependencyList(allocator: Allocator, io: Io, directory: []const u8, digest: Digest, state: []const u8) void {
+    if (loadAt(allocator, io, directory, digest, "state")) |old| {
+        if (std.mem.eql(u8, old, state)) return;
+    }
+    storeAt(allocator, io, directory, digest, "state", state);
 }
+
+pub const discoveryKey = @import("Project/PackageCacheKey.zig").discovery;
+
+// Built from live inputs in the current invocation, never deserialized.
+pub const Discovery = struct {
+    graph: Packages.Graph,
+    index: Modules.Index,
+};
 
 pub fn loadBackendState(allocator: Allocator, io: Io, source_path: []const u8, target_name: []const u8, backend: []const u8) ?BackendState {
     const state_digest = artifactKey("backend-input-state", &.{ source_path, target_name, backend });
@@ -373,25 +402,8 @@ pub fn loadBackendState(allocator: Allocator, io: Io, source_path: []const u8, t
     return state;
 }
 
-pub fn storeBackendState(
-    allocator: Allocator,
-    io: Io,
-    source_path: []const u8,
-    target_name: []const u8,
-    backend: []const u8,
-    files: []const []const u8,
-    providers: []const Packages.BoundaryProvider,
-    graph: Packages.Graph,
-    index: Modules.Index,
-    observations: []const Observation,
-) void {
-    const state_payload = std.json.Stringify.valueAlloc(allocator, BackendState{
-        .observations = observations,
-        .discovery = discoveryKey(allocator, graph, index) catch return,
-        .files = files,
-        .providers = providers,
-    }, .{}) catch return;
-    store(allocator, io, artifactKey("backend-input-state", &.{ source_path, target_name, backend }), "state", state_payload);
+pub fn storeBackendState(allocator: Allocator, io: Io, source_path: []const u8, target_name: []const u8, backend: []const u8, payload: []const u8) void {
+    store(allocator, io, artifactKey("backend-input-state", &.{ source_path, target_name, backend }), "state", payload);
 }
 
 pub fn loadAst(allocator: Allocator, io: Io, path: []const u8, source: []const u8) ?Ast.Program {
@@ -491,6 +503,22 @@ pub fn backendKeyWithWorkers(
 }
 
 fn fileDigest(io: Io, path: []const u8, limit: u64) !Digest {
+    return readDigest(io, path, limit, null);
+}
+
+// A reader publishes a complete, immutable fragment only after copying it.
+// The frontend never waits for a slot. Large or late inputs use normal I/O.
+const Fragment = struct {
+    ready: std.atomic.Value(bool) = .init(false),
+    source: []const u8 = &.{},
+};
+
+const Capture = struct {
+    fragment: *Fragment,
+    remaining: *[]u8,
+};
+
+fn readDigest(io: Io, path: []const u8, limit: u64, capture: ?Capture) !Digest {
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var hash = Blake3.init(.{});
@@ -501,7 +529,18 @@ fn fileDigest(io: Io, path: []const u8, limit: u64) !Digest {
         offset += n;
         if (offset > limit) return error.StreamTooLong;
         hash.update(buffer[0..n]);
-        if (n < buffer.len) break;
+        if (n < buffer.len) {
+            if (capture) |slot| {
+                const remaining = slot.remaining.*;
+                if (offset == n and n <= remaining.len) {
+                    @memcpy(remaining[0..n], buffer[0..n]);
+                    slot.remaining.* = remaining[n..];
+                    slot.fragment.source = remaining[0..n];
+                    slot.fragment.ready.store(true, .release);
+                }
+            }
+            break;
+        }
     }
     var digest: Digest = undefined;
     hash.final(&digest);
@@ -515,24 +554,42 @@ const FileBatch = struct {
     limit: u64,
     failure: ?anyerror = null,
 
+    fragments: []Fragment = &.{},
+    remaining: []u8 = &.{},
+
     fn run(self: *FileBatch) void {
-        for (self.paths, self.digests) |path, *digest| {
-            digest.* = fileDigest(self.io, path, self.limit) catch |err| {
-                self.failure = err;
-                return;
-            };
+        // Root fragments are potential catalog inputs. Give them priority
+        // without changing the order of the digests used by the key.
+        if (self.fragments.len != 0) self.scan(true) catch |err| {
+            self.failure = err;
+            return;
+        };
+        self.scan(false) catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn scan(self: *FileBatch, first: bool) !void {
+        for (self.paths, self.digests, 0..) |path, *digest, i| {
+            if (self.fragments.len != 0 and Modules.isFragmentFile(std.fs.path.basename(path)) != first) continue;
+            digest.* = try readDigest(self.io, path, self.limit, if (first) .{ .fragment = &self.fragments[i], .remaining = &self.remaining } else null);
         }
     }
 };
 
 const FileLimit = 128 * 1024 * 1024;
 
-fn readFiles(io: Io, paths: []const []const u8, digests: []Digest, count: u16, limit: u64) !void {
+fn readFiles(io: Io, paths: []const []const u8, digests: []Digest, count: u16, limit: u64, pending: ?*PendingSources) !void {
     var batches: [Workers.max_count]FileBatch = undefined;
     for (batches[0..count], 0..) |*batch, i| {
         const first = i * paths.len / count;
         const end = (i + 1) * paths.len / count;
         batch.* = .{ .io = io, .paths = paths[first..end], .digests = digests[first..end], .limit = limit };
+        if (pending) |job| {
+            batch.fragments = job.fragments[first..end];
+            const size = job.storage.len / count;
+            batch.remaining = job.storage[i * size ..][0..size];
+        }
     }
     Workers.run(FileBatch, batches[0..count], FileBatch.run);
     for (batches[0..count]) |batch| if (batch.failure) |err| return err;
@@ -543,8 +600,13 @@ fn readFiles(io: Io, paths: []const []const u8, digests: []Digest, count: u16, l
 pub const PendingSources = struct {
     thread: ?std.Thread = null,
     readers: u16 = 0,
+    discovery: ?Discovery = null,
+    discovery_digest: ?Digest = null,
     paths: []const []const u8 = &.{},
     digests: []Digest = &.{},
+    fragments: []Fragment = &.{},
+    storage: []u8 = &.{},
+    borrowed: usize = 0,
     read_ok: bool = false,
     accepted: bool = false,
     inconsistent: bool = false,
@@ -555,6 +617,9 @@ pub const PendingSources = struct {
         for (paths) |path| if (!std.mem.endsWith(u8, path, ".sx")) return;
         self.paths = paths;
         self.digests = arena.alloc(Digest, paths.len) catch return;
+        self.fragments = arena.alloc(Fragment, paths.len) catch return;
+        @memset(self.fragments, .{});
+        self.storage = arena.alloc(u8, 2 * 1024 * 1024) catch return;
         // Leave two lanes for independent module roots on four-way builds.
         const readers = if (count == 4) 2 else count - 1;
         self.thread = std.Thread.spawn(.{ .stack_size = Workers.stack_bytes }, run, .{ self, io, readers }) catch return;
@@ -562,8 +627,24 @@ pub const PendingSources = struct {
     }
 
     fn run(self: *PendingSources, io: Io, count: u16) void {
-        readFiles(io, self.paths, self.digests, count, FileLimit) catch return;
+        readFiles(io, self.paths, self.digests, count, FileLimit, self) catch return;
         self.read_ok = true;
+    }
+
+    pub fn matchesIndex(self: *const PendingSources, index: Modules.Index) bool {
+        if (self.fragments.len == 0 or self.paths.len != index.providers.len) return false;
+        for (self.paths, index.providers) |path, provider| {
+            if (!std.mem.eql(u8, path, provider.path)) return false;
+        }
+        return true;
+    }
+
+    pub fn catalogSource(self: *PendingSources, module: usize, path: []const u8) ?[]const u8 {
+        if (module >= self.fragments.len or !std.mem.eql(u8, self.paths[module], path)) return null;
+        const fragment = &self.fragments[module];
+        if (!fragment.ready.load(.acquire)) return null;
+        self.borrowed += 1;
+        return fragment.source;
     }
 
     pub fn join(self: *PendingSources) void {
@@ -573,11 +654,11 @@ pub const PendingSources = struct {
 
     pub fn verify(self: *PendingSources, files: []const []const u8, units: []const @import("Project/Reexports.zig").Unit) void {
         self.join();
-        // Resources outside the module table take the regular path. Compare
-        // every byte sequence observed by the frontend to the speculative
-        // read, including catalog and public-surface scans.
-        if (!self.read_ok or files.len != self.paths.len or files.len != units.len) return;
-        for (files, self.paths) |path, previous| if (!std.mem.eql(u8, path, previous)) return;
+        // A borrowed source requires a complete, matching module table.
+        // Additional resources follow the table and require a fresh full key.
+        self.inconsistent = self.borrowed != 0;
+        if (!self.read_ok or files.len < units.len or units.len != self.paths.len) return;
+        for (files[0..units.len], self.paths) |path, previous| if (!std.mem.eql(u8, path, previous)) return;
         for (units, self.digests) |unit, actual| {
             const source = unit.source orelse continue;
             var expected: Digest = undefined;
@@ -587,12 +668,16 @@ pub const PendingSources = struct {
                 return;
             }
         }
-        self.accepted = true;
+        self.inconsistent = false;
+        self.accepted = files.len == units.len;
     }
 
     pub fn key(self: *const PendingSources, allocator: Allocator, io: Io, files: []const []const u8, providers: []const Packages.BoundaryProvider, command: []const u8, variant: []const u8, workers: u16) !Digest {
         if (self.inconsistent) return error.SourceChanged;
-        return inputKey(allocator, io, files, providers, command, variant, workers, FileLimit, if (self.accepted) self.digests else null);
+        const inputs = try inputKey(allocator, io, files, providers, command, variant, workers, FileLimit, if (self.accepted) self.digests else null);
+        // A changed package mapping may preserve every path and source byte.
+        const discovery = self.discovery_digest orelse return inputs;
+        return artifactKey("discovered-executable", &.{ &discovery, &inputs });
     }
 };
 
@@ -617,7 +702,7 @@ fn inputKey(
     }.before);
     const scratch = try allocator.alloc(Digest, if (ready == null) files.len else 0);
     defer allocator.free(scratch);
-    if (ready == null) try readFiles(io, files, scratch, Workers.selectedCount(files.len, workers), limit);
+    if (ready == null) try readFiles(io, files, scratch, Workers.selectedCount(files.len, workers), limit, null);
     const digests = ready orelse scratch;
     // Fold in path order, independently of completion order. Workers have
     // no access to the caller's allocator or the shared manifest map.
@@ -737,23 +822,14 @@ fn entryKey(
 }
 
 // A single key may cover hundreds of files sharing the same directories.
-// Borrow directory slices from the input paths only for this key. Replay the
-// exact path and bytes at each occurrence, including the final cwd manifest.
+// Borrow directory slices only for this key. Replay a digest of the exact
+// path and contents at each occurrence, including the final cwd manifest.
 const ManifestReads = struct {
-    const Manifest = struct { path: []const u8, contents: []const u8 };
-
     allocator: Allocator,
     io: Io,
-    entries: std.StringHashMapUnmanaged(?Manifest) = .empty,
+    entries: std.StringHashMapUnmanaged(?Digest) = .empty,
 
     fn deinit(self: *ManifestReads) void {
-        var values = self.entries.valueIterator();
-        while (values.next()) |slot| {
-            if (slot.*) |manifest| {
-                self.allocator.free(manifest.path);
-                self.allocator.free(manifest.contents);
-            }
-        }
         self.entries.deinit(self.allocator);
     }
 
@@ -782,12 +858,17 @@ const ManifestReads = struct {
                 if (err != error.FileNotFound) _ = self.entries.remove(directory);
                 return;
             };
-            entry.value_ptr.* = .{ .path = path, .contents = contents };
+            defer self.allocator.free(path);
+            defer self.allocator.free(contents);
+            var fingerprint = Blake3.init(.{});
+            fingerprint.update(std.mem.asBytes(&path.len));
+            fingerprint.update(path);
+            fingerprint.update(contents);
+            var digest: Digest = undefined;
+            fingerprint.final(&digest);
+            entry.value_ptr.* = digest;
         }
-        if (entry.value_ptr.*) |manifest| {
-            hasher.update(manifest.path);
-            hasher.update(manifest.contents);
-        }
+        if (entry.value_ptr.*) |*digest| hasher.update(digest);
     }
 };
 
@@ -838,7 +919,6 @@ fn storeAt(
     kind: []const u8,
     payload: []const u8,
 ) void {
-    Io.Dir.cwd().createDirPath(io, directory) catch return;
     const path = entryPathAt(allocator, directory, digest, kind) catch return;
     var atomic = Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = true, .replace = true }) catch return;
     defer atomic.deinit(io);
@@ -888,10 +968,15 @@ test "manifest reads replay each occurrence and expire between keys" {
     defer reads.deinit();
     var actual = Blake3.init(.{});
     var expected = Blake3.init(.{});
+    var fingerprint = Blake3.init(.{});
+    fingerprint.update(std.mem.asBytes(&path.len));
+    fingerprint.update(path);
+    fingerprint.update("one");
+    var manifest: Digest = undefined;
+    fingerprint.final(&manifest);
     for (0..2) |_| {
         try reads.hashDirectory(&actual, root);
-        expected.update(path);
-        expected.update("one");
+        expected.update(&manifest);
     }
     try std.testing.expectEqual(1, reads.entries.count());
     var a: [Blake3.digest_length]u8 = undefined;
@@ -1205,4 +1290,78 @@ test "cache key compiler identity covers all four ranges and the uneven tail" {
         try std.testing.expect(!std.mem.eql(u8, &expected, &actual));
         data[index] = 0;
     }
+}
+
+test "cache key shares only complete matching fragments and never publishes conflicting reads" {
+    const Unit = @import("Project/Reexports.zig").Unit;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &dir.sub_path, "@Main.sx" });
+    try dir.dir.writeFile(io, .{ .sub_path = "@Main.sx", .data = "first" });
+    const files = [_][]const u8{path} ** 256;
+    const units = try a.alloc(Unit, files.len);
+    @memset(units, .{});
+    var job: PendingSources = .{};
+    job.start(a, io, &files, 4);
+    job.join();
+    if (!job.read_ok) return error.SkipZigTest;
+    try std.testing.expect(job.catalogSource(0, "Other.sx") == null);
+    try std.testing.expect(job.catalogSource(files.len, path) == null);
+    units[0].source = job.catalogSource(0, path);
+    try std.testing.expectEqualStrings("first", units[0].source.?);
+    var extra = job;
+    const expanded = files ++ [_][]const u8{"asset.bin"};
+    extra.verify(&expanded, units);
+    try std.testing.expect(!extra.accepted and !extra.inconsistent);
+    var failed = job;
+    failed.read_ok = false;
+    failed.verify(&files, units);
+    try std.testing.expect(failed.inconsistent);
+    units[1].source = "other";
+    job.verify(&files, units);
+    try std.testing.expect(job.inconsistent);
+
+    var slot: Fragment = .{};
+    var small: [4]u8 = undefined;
+    var remaining: []u8 = &small;
+    _ = try readDigest(io, path, FileLimit, .{ .fragment = &slot, .remaining = &remaining });
+    try std.testing.expect(!slot.ready.load(.acquire));
+}
+
+test "cache key includes the ordered discovery graph even with identical file contents" {
+    const graph = Packages.Graph{ .packages = &.{}, .explicit = false };
+    const index = Modules.Index{ .providers = &.{} };
+    var job = PendingSources{ .discovery_digest = discoveryKey(graph, index) };
+    const first = try job.key(std.testing.allocator, std.testing.io, &.{}, &.{}, "compile", "release", 1);
+    var changed = graph;
+    changed.explicit = true;
+    job.discovery_digest = discoveryKey(changed, index);
+    const second = try job.key(std.testing.allocator, std.testing.io, &.{}, &.{}, "compile", "release", 1);
+    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+}
+
+test "cache key publication skips only identical dependency lists and repairs corrupt entries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &dir.sub_path, "nested" });
+    const digest = artifactKey("frontend-state", &.{ "Main.sx", "test" });
+    publishDependencyList(a, io, root, digest, "first");
+    const written = statistics().bytes_written;
+    try std.testing.expectEqualStrings("first", loadAt(a, io, root, digest, "state").?);
+    publishDependencyList(a, io, root, digest, "first");
+    try std.testing.expectEqual(written, statistics().bytes_written);
+    publishDependencyList(a, io, root, digest, "other");
+    try std.testing.expectEqualStrings("other", loadAt(a, io, root, digest, "state").?);
+    const path = try entryPathAt(a, root, digest, "state");
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "broken" });
+    publishDependencyList(a, io, root, digest, "other");
+    try std.testing.expectEqualStrings("other", loadAt(a, io, root, digest, "state").?);
 }
