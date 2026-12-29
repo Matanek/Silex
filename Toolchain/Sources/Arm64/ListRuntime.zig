@@ -1217,6 +1217,13 @@ fn storeValue(
     source: A64.Register,
     slot: Machine.Slot,
 ) Allocator.Error!void {
+    // A partially resident aggregate takes this scalar fallback even when
+    // individual fields share a SIMD register. Preserve its other lane.
+    if (function.float_lane_slots.len != 0) if (function.float_lane_slots[slot]) |lane| {
+        try words.append(allocator, A64.moveGeneralToFloat(.x9, source, false));
+        try words.append(allocator, A64.insertFloat32Lane(@enumFromInt(lane.register), .x9, lane.lane));
+        return;
+    };
     if (function.float_register_slots.len != 0) if (function.float_register_slots[slot]) |number| {
         const destination: A64.Register = @enumFromInt(number);
         try words.append(allocator, A64.moveGeneralToFloat(destination, source, false));

@@ -6,6 +6,10 @@ required changes. Each release candidate adds its French entry first in
 is recorded under `## [Unreleased]` and consolidated when preparing a release.
 This editorial history starts with version 0.44.1.
 
+## [Unreleased]
+
+- On ARM64, reading a struct from a list now preserves floating-point fields packed into a SIMD register even when other fields remain in memory. This fixes incorrect results in calculations such as 3D bounding volumes.
+
 ## [0.49.1] - 2026-12-28
 
 ### Why upgrade?

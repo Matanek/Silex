@@ -6,6 +6,10 @@ française, puis sa traduction anglaise dans `CHANGELOG.md`. Les changements en
 cours sont consignés sous `## [Unreleased]`, puis regroupés lors de la release.
 Cet historique éditorial commence à la version 0.44.1.
 
+## [Unreleased]
+
+- Sur ARM64, la lecture d’une structure dans une liste préserve désormais les champs flottants regroupés dans un registre SIMD même si d’autres champs restent en mémoire. Ce défaut pouvait fausser le calcul des volumes englobants en 3D.
+
 ## [0.49.1] - 2026-12-28
 
 ### Pourquoi mettre à jour ?

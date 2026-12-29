@@ -430,6 +430,11 @@ test "deferred vector subtraction preserves snapshots across later scalar loads"
 }
 
 test "wide float32 collection loads insert both resident SIMD lanes" {
+    try checkWideFloatLanes(17);
+    try checkWideFloatLanes(null);
+}
+
+fn checkWideFloatLanes(last_register: ?u5) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -441,7 +446,7 @@ test "wide float32 collection loads insert both resident SIMD lanes" {
         .return_width = 1,
         .slot_count = 8,
         .frame_size = try Machine.frameSize(8),
-        .float_register_slots = &.{ null, null, null, 16, 16, 17, 18, 19 },
+        .float_register_slots = &.{ null, null, null, 16, 16, last_register, 18, 19 },
         .float_lane_slots = &.{ null, null, null, .{ .register = 16, .lane = 0, .partner = 4 }, .{ .register = 16, .lane = 1, .partner = 3 }, null, null, null },
         .instructions = &.{
             .{ .constant_int = .{ .result = 2, .bits = 0 } },
