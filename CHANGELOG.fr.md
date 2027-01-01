@@ -6,9 +6,19 @@ française, puis sa traduction anglaise dans `CHANGELOG.md`. Les changements en
 cours sont consignés sous `## [Unreleased]`, puis regroupés lors de la release.
 Cet historique éditorial commence à la version 0.44.1.
 
-## [Unreleased]
+## [0.49.2] - 2027-01-01
 
-- Sur ARM64, la lecture d’une structure dans une liste préserve désormais les champs flottants regroupés dans un registre SIMD même si d’autres champs restent en mémoire. Ce défaut pouvait fausser le calcul des volumes englobants en 3D.
+### Pourquoi mettre à jour ?
+
+Sur ARM64, un calcul pouvait produire un résultat incorrect après la lecture d’une structure dans une liste. Les volumes englobants en 3D comptent parmi les calculs concernés.
+
+### Changements
+
+- Sur ARM64, la lecture d’une structure dans une liste préserve désormais les champs flottants regroupés dans un registre SIMD même si d’autres champs restent en mémoire.
+
+### Impact et migration
+
+Recompilez les programmes ARM64 concernés. Aucune modification du code source ni des dépendances n’est nécessaire.
 
 ## [0.49.1] - 2026-12-28
 
